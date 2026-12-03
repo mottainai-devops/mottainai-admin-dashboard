@@ -16,10 +16,13 @@ import { Plus, Edit, Trash2, Building2, Zap, RefreshCw, CheckCircle2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { LotSelector } from "@/components/LotSelector";
+import { buildCompanyLotChanges, initializeCompanyLots } from "@/lib/companyLotEdits";
 
 interface OperationalLot {
   lotCode: string;
   lotName: string;
+  hasPaytWebhook?: boolean;
+  hasMonthlyWebhook?: boolean;
 }
 
 interface EditableOperationalLot extends OperationalLot {
@@ -33,6 +36,7 @@ interface Company {
   companyName: string;
   companyType?: string;
   operationalLots: OperationalLot[];
+  editRevision: string;
   active: boolean;
   paystackSetupStatus?: string;
   paystackSubaccountCode?: string;
@@ -441,11 +445,7 @@ export default function Companies() {
 
   const handleEdit = (company: Company) => {
     setSelectedCompany(company);
-    setEditLots(company.operationalLots.map(lot => ({
-      ...lot,
-      paytWebhook: '',
-      monthlyWebhook: '',
-    })));
+    setEditLots(initializeCompanyLots(company.operationalLots));
     setIsEditDialogOpen(true);
   };
 
@@ -453,12 +453,11 @@ export default function Companies() {
     e.preventDefault();
     if (!selectedCompany) return;
     const formData = new FormData(e.currentTarget);
-    if (editLots.length === 0) { toast.error("Please add at least one operational lot"); return; }
     const pin = String(formData.get('pin') || '').trim();
     updateMutation.mutate({
       id: selectedCompany._id,
       companyName: formData.get('companyName') as string,
-      operationalLots: editLots,
+      lotChanges: buildCompanyLotChanges(selectedCompany, editLots),
       ...(pin ? { pin } : {}),
     });
   };
@@ -726,9 +725,9 @@ export default function Companies() {
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="edit-pin">Set new Mobile App PIN (optional)</Label>
-                    <Input id="edit-pin" name="pin" placeholder="Leave empty to retain the existing PIN" minLength={4} maxLength={8} />
+                    <Input id="edit-pin" name="pin" placeholder="Leave empty to retain the existing PIN" minLength={4} maxLength={6} />
                   </div>
-                  <LotSelector selectedLots={editLots} onLotsChange={setEditLots} />
+                  <LotSelector selectedLots={editLots} onLotsChange={setEditLots} existingLots={selectedCompany.operationalLots} allowAdd={false} />
                 </div>
                 <DialogFooter>
                   <Button type="button" variant="outline" onClick={() => { setIsEditDialogOpen(false); setSelectedCompany(null); }}>

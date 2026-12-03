@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Search, MapPin, Building2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import type { ReadableCompanyLot } from "@/lib/companyLotEdits";
 
 interface Lot {
   id: string;
@@ -27,14 +28,16 @@ interface SelectedLot {
 interface LotSelectorProps {
   selectedLots: SelectedLot[];
   onLotsChange: (lots: SelectedLot[]) => void;
+  existingLots?: ReadableCompanyLot[];
+  allowAdd?: boolean;
 }
 
-export function LotSelector({ selectedLots, onLotsChange }: LotSelectorProps) {
+export function LotSelector({ selectedLots, onLotsChange, existingLots = [], allowAdd = true }: LotSelectorProps) {
   const [searchQuery, setSearchQuery] = useState("");
   const [showDropdown, setShowDropdown] = useState(false);
 
   // lots.list returns { lots: [...], totalCount: N, ... } — unwrap the array
-  const { data: lotsResponse, isLoading } = trpc.lots.list.useQuery(undefined);
+  const { data: lotsResponse, isLoading } = trpc.lots.list.useQuery(undefined, { enabled: allowAdd });
   const availableLots: Lot[] = Array.isArray(lotsResponse)
     ? lotsResponse
     : Array.isArray((lotsResponse as any)?.lots)
@@ -57,8 +60,8 @@ export function LotSelector({ selectedLots, onLotsChange }: LotSelectorProps) {
     const newLot: SelectedLot = {
       lotCode: lot.lotCode,
       lotName: lot.lotName,
-      paytWebhook: lot.paytWebhook || "",
-      monthlyWebhook: lot.monthlyWebhook || "",
+      paytWebhook: "",
+      monthlyWebhook: "",
     };
     onLotsChange([...selectedLots, newLot]);
     setSearchQuery("");
@@ -74,14 +77,12 @@ export function LotSelector({ selectedLots, onLotsChange }: LotSelectorProps) {
     field: "paytWebhook" | "monthlyWebhook",
     value: string
   ) => {
-    const updated = [...selectedLots];
-    updated[index][field] = value;
-    onLotsChange(updated);
+    onLotsChange(selectedLots.map((lot, i) => i === index ? { ...lot, [field]: value } : lot));
   };
 
   return (
     <div className="space-y-4">
-      <div className="space-y-2">
+      {allowAdd ? <div className="space-y-2">
         <Label>Search & Add Operational Lots</Label>
         <div className="relative">
           <Search className="absolute left-3 top-3 h-4 w-4 text-muted-foreground" />
@@ -146,7 +147,10 @@ export function LotSelector({ selectedLots, onLotsChange }: LotSelectorProps) {
         <p className="text-sm text-muted-foreground">
           {availableLots.length} active operational lots available
         </p>
-      </div>
+      </div> : <p className="text-sm text-muted-foreground">
+        Leave configured routes blank to retain them. Removing the final lot is allowed.
+        Adding or transferring lots requires the guarded lot-management path.
+      </p>}
 
       {selectedLots.length > 0 && (
         <div className="space-y-3">
@@ -178,8 +182,8 @@ export function LotSelector({ selectedLots, onLotsChange }: LotSelectorProps) {
                     onChange={(e) =>
                       handleWebhookChange(index, "paytWebhook", e.target.value)
                     }
-                    placeholder="https://..."
-                    required
+                    placeholder={existingLots.some(existing => existing.lotCode === lot.lotCode && existing.hasPaytWebhook) ? "Leave empty to retain configured route" : "https://..."}
+                    required={!existingLots.some(existing => existing.lotCode === lot.lotCode && existing.hasPaytWebhook)}
                   />
                 </div>
                 <div>
@@ -190,8 +194,8 @@ export function LotSelector({ selectedLots, onLotsChange }: LotSelectorProps) {
                     onChange={(e) =>
                       handleWebhookChange(index, "monthlyWebhook", e.target.value)
                     }
-                    placeholder="https://..."
-                    required
+                    placeholder={existingLots.some(existing => existing.lotCode === lot.lotCode && existing.hasMonthlyWebhook) ? "Leave empty to retain configured route" : "https://..."}
+                    required={!existingLots.some(existing => existing.lotCode === lot.lotCode && existing.hasMonthlyWebhook)}
                   />
                 </div>
               </CardContent>
