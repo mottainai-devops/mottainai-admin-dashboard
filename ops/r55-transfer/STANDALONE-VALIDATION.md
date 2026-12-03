@@ -40,3 +40,7 @@ The owner's clarification that Urban Spirit receives commercial tax and Mottaina
 There is **no proven production all-writer/all-channel fence**, durable storage adapter, topology solution, live reader proof, complete live writer/channel inventory, trusted real issuer registry, approval collection path or production identity binder. A fixture deny boundary, mock signatures or CLI-only lock cannot establish one. The operator CLI cannot accept a DB/URL/credential/adapter or external snapshot path and has no production execution mode. Missing or drifted gates leave the synthetic operation held; neither a TTL nor an unknown acknowledgement releases it.
 
 No production adapter, application file, package script or workflow was changed. Keep draft PR #23 unmerged and non-executable. Offline coverage is not permission to run a transfer, release a fence, create a pickup, change money, deploy or alter workflow/protection policy.
+
+## Review disposition
+
+The offline suite and repository Core Green are separate gates. Require Core Green on the current draft head; a green check from an earlier revision does not transfer. Neither check proves that a production adapter or an all-writer fence exists. This draft cannot execute a live transfer.
