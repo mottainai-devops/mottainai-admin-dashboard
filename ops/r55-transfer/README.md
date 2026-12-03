@@ -2,6 +2,8 @@
 
 **STOP: not a production executable.** The current deployment is reported to be standalone MongoDB. This candidate rejects standalone and unknown topology. It has no MongoDB driver, database connection, environment loader, provider client, production identity mapping, API handler or startup hook. No production data, credentials, customer details or routes were used. It does not make Dalco pickup safe or enable any pickup.
 
+**Implemented offline follow-up:** `standalone-companion.mjs` is a distinct portable snapshot/restartable fake with actual independent remove/add/receipt CAS legs, durable intent/ack and recovery. It reuses the existing core as a detached signed-validation oracle; the original core still refuses standalone. Both confirmed native clients, FS mobile and Mottainai Survey mobile, have separate required WS3 cases. `STANDALONE-DESIGN.md` details the lifecycle and limits. No production all-writer/all-channel fence is implemented or proven.
+
 All new files are under `ops/r55-transfer/`. Existing application files, workflows, package scripts and WS1 files are unchanged. The code uses only built-in Node modules and synthetic data. Node 22 is sufficient; no install, network request or external account is needed.
 
 ## Rehearse safely
@@ -15,6 +17,14 @@ node ops/r55-transfer/cli.mjs --fixture after-410 --transfer DIC-413
 node ops/r55-transfer/cli.mjs --fixture after-413 --transfer WAS-061
 node ops/r55-transfer/cli.mjs --fixture after-061 --delist-w
 node ops/r55-transfer/cli.mjs --fixture after-delist --inverse synthetic-prepare-3
+```
+
+Exercise the distinct standalone companion and a restart after an unknown source-write acknowledgement:
+
+```sh
+node --test ops/r55-transfer/offline-checks.mjs ops/r55-transfer/standalone-checks.mjs
+node ops/r55-transfer/standalone-cli.mjs --fixture baseline --transfer DIC-410
+node ops/r55-transfer/standalone-cli.mjs --fixture baseline --transfer DIC-410 --simulate --crash-at leg-0:after
 ```
 
 The CLI defaults to dry run. Exactly one transfer, delist or inverse operation is allowed. Unknown/repeated options, extra operations, arbitrary paths, URIs and `--commit` are rejected. `--simulate-commit` optionally changes ephemeral synthetic memory only; the process exits without persisting it. Even `NODE_ENV=production` cannot select a database or bypass the synthetic store. Mock issuers are generated in memory for rehearsal; they provide **no real authorization**.
@@ -33,7 +43,7 @@ All gates bind the exact request, before-state, projected state and current priv
 
 WS3 proof must identify its verification revision, routing-code revision, actual approved channel set and prospective lot/destination binding. Every attested channel covers PAYT/monthly and residential/commercial with the exact preserved private route-input digest. It must show resolved operator identity, future-only treatment and case-specific evidence. The CLI does not discover the actual Dalco channel, create or edit routes, calculate financial allocation, change subaccounts, create provider resources, or infer that copying DIC routes makes Dalco safe. A lot-aware WS3 resolver must be independently built and verified first. All declared channels are checked; real completeness of channel inventory must be attested by WS3, not guessed here.
 
-DIC money for a Dalco destination fails closed. A narrowly explicit residential exception requires a structured policy revision, treatment digest and prospective expiry in the operation, exact matching owner approval, plus WS3's matching unchanged-legacy-residential case evidence. It can never authorize commercial DIC routing. This exception does **not** assert that existing residential allocations are common across lots or safe to change. The reported existing per-lot/class distinctions require separate evidence; no split table or routing policy is invented here. Existing unpaid, queued and settled requests stay unchanged.
+**Owner clarification enforced:** the prior residential old-operator exception is retired in the shared offline core and companion. Any `legacyResidential` request field or non-null signed owner exception is rejected. Forward 410/413/061 must resolve to DALCO for both residential and commercial on every admitted channel; old DIC/W fallback is never accepted. “Residential unchanged” means existing share rates by customer type, not old operator identity. Opaque synthetic share-rate metadata and historical records are preserved. Urban Spirit is the owner's commercial tax recipient; Mottainai is the main payout recipient. These are documented requirements, not implemented production money routing: no allocation rates/table, tax/payout changes, identifiers or provider adapter are invented. Existing unpaid, queued and settled treatment stays unchanged. Conditional inverses still require separate fresh source-specific authorization and are not forward fallback.
 
 Delisting is a separate `active=false` operation only after WAS-061 has a committed transfer receipt, it is uniquely at Dalco, and W has a freshly confirmed zero-lot list. It requires versioned collection/writer inventory, prior-record count/digest, historical readability proof and no unresolved W work. W's identity, records and history remain. There is no delete, cascade, orphaning or automatic record reassignment. A real complete collection inventory and real inactive-record reader behavior remain unverified.
 
@@ -43,10 +53,10 @@ The private journal and state commit together. Reusing an operation ID with a di
 
 For a transaction-capable future MongoDB deployment, a separate reviewed adapter would need an actual topology check, session transactions, explicit snapshot/majority durability policy, unique journal idempotency index and compare-and-set filters that prove all relevant before-state fields even for legacy writers that do not bump revisions. It must not treat an unavailable session or standalone server as a reason to downgrade to two saves. A memory generation fence is stronger than ordinary Mongo snapshot isolation: the real implementation also needs a demonstrable global affected-lot uniqueness/phantom fence covering **all** company writers. Existing writers that ignore such a fence can violate cross-document uniqueness even while a new CLI transacts. Do not claim this simulator solves that deployment problem. Unknown commit acknowledgement must stop for journal reconciliation, never blindly replay or report success.
 
-The deployed standalone case requires a different, explicitly recoverable lifecycle plus verifiable all-channel billing suspension and all-writer fencing. `STANDALONE-DESIGN.md` names the missing enforcement and acceptance cases. A lock/journal alone is not sufficient. No live standalone executor is supplied because those enforcement prerequisites are outside this bounded candidate and not proven.
+The deployed standalone case requires verifiable all-channel billing suspension and all-writer fencing. The distinct companion exercises a recoverable lifecycle against a trusted snapshot fake, including a fresh-process restart; `STANDALONE-DESIGN.md` describes actual coverage and missing enforcement. A CLI lock/journal or mock signature alone is insufficient. No live standalone executor is supplied because real enforcement prerequisites are outside this bounded candidate and not proven.
 
 ## Validation boundary
 
-The built-in Node test suite exercises offline dry-run defaults, exact allowlist, stale state/CAS, duplicate/orphan checks, scope and ordinary visibility gates, signatures/expiry, WS3 mode/class/channel coverage, DIC money denial and explicit residential exception, atomic rollback on injected failures, concurrent and phantom writers, idempotent replay, conditional inverses, sequential transfers and separate retained delisting. It does not connect to MongoDB, run integration checks against the Admin server, validate the actual deployed reader, validate real payment routes, run a billable pickup or prove standalone recovery.
+The original suite exercises offline dry-run defaults, exact allowlist, stale state/CAS, duplicate/orphan checks, scope/ordinary visibility, independent signatures/expiry, WS3 mode/class/channel coverage, old-operator denial and retired-exception denial, atomic transaction failure, concurrency, replay, inverse and retained delist. The new companion suite adds independent-leg intent/ack crash recovery at every boundary, JSON restart and a fresh Node process, both-native-client cases, all admitted writer/channel denial, lease/epoch/gate drift, known orphan reconciliation versus foreign duplicate/orphan refusal, no stale rollback and share-rate metadata preservation. Neither suite connects to MongoDB, validates deployed reader/provider routes, runs a billable pickup or proves production standalone durability/recovery/fencing.
 
 No merge, release, deployment, production mutation, provider activity, branch protection change, gate change or live acceptance test is authorized by this candidate.

@@ -113,18 +113,15 @@ test('bare billing verified boolean is insufficient', async () => {
   const c = setup(); changeClaim(c, 'ws3', claims => { for (const key of Object.keys(claims)) if (!['version', 'binding'].includes(key)) delete claims[key]; claims.verified = true; });
   await rejectedUnchanged(c, 'WS3_VERSIONED_PROOF');
 });
-test('explicit owner+WS3 legacy residential gate allows only specified prospective treatment', async () => {
+test('retired residential operator exception is denied even when previously independently signed', async () => {
   const c = setup();
   c.request.legacyResidential = { policyRevision: 'synthetic-legacy-policy-v1', treatmentDigest: digest('synthetic-legacy-residential'), prospectiveUntil: CLOCK + 60000 };
-  c.options.attestations = makeGates(c.state, c.request, c.issuers);
-  changeClaim(c, 'ws3', claims => { for (const entry of claims.cases.filter(item => item.customerClass === 'residential')) Object.assign(entry, { resolvedOperator: IDs.dic, treatment: 'explicit-unchanged-legacy-residential', ...c.request.legacyResidential }); });
-  assert.equal((await runOperation(c.store, c.request, c.options)).status, 'synthetic-applied');
+  await rejectedUnchanged(c, 'LEGACY_RESIDENTIAL_OPERATOR_EXCEPTION_RETIRED');
 });
-test('legacy residential exception never allows commercial DIC routing', async () => {
-  const c = setup(); c.request.legacyResidential = { policyRevision: 'synthetic-legacy', treatmentDigest: digest('legacy'), prospectiveUntil: CLOCK + 60000 };
-  c.options.attestations = makeGates(c.state, c.request, c.issuers);
-  changeClaim(c, 'ws3', claims => { Object.assign(claims.cases.find(item => item.customerClass === 'commercial'), { resolvedOperator: IDs.dic, treatment: 'explicit-unchanged-legacy-residential', ...c.request.legacyResidential }); });
-  await rejectedUnchanged(c, 'DIC_MONEY_REFUSED');
+test('owner cannot reintroduce retired operator fallback inside a signed approval', async () => {
+  const c = setup();
+  changeClaim(c, 'owner', claims => { claims.legacyResidential = { policyRevision: 'synthetic-retired' }; });
+  await rejectedUnchanged(c, 'LEGACY_RESIDENTIAL_OPERATOR_EXCEPTION_RETIRED');
 });
 for (const point of ['afterSource', 'beforeJournal', 'afterJournal']) test(`failure ${point} rolls back companies and journal together`, async () => {
   const c = setup(); c.options.hooks = { [point]: () => { throw new GuardError('INJECTED_FAILURE'); } }; await rejectedUnchanged(c, 'INJECTED_FAILURE');

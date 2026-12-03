@@ -64,6 +64,9 @@ function validateRequest(request) {
   demand(['transfer', 'delist', 'inverse'].includes(request.operation), 'EXACTLY_ONE_OPERATION');
   demand(typeof request.operationId === 'string' && /^[a-z0-9-]{8,80}$/.test(request.operationId), 'OPERATION_ID_REQUIRED');
   demand(typeof request.expectedState === 'string' && /^[a-f0-9]{64}$/.test(request.expectedState), 'STATE_DIGEST_REQUIRED');
+  // Owner clarification: residential unchanged means share rate, NEVER old operator.
+  // Retired even when independently signed. No forward old DIC/W fallback is admitted.
+  demand(!Object.hasOwn(request, 'legacyResidential'), 'LEGACY_RESIDENTIAL_OPERATOR_EXCEPTION_RETIRED');
   if (request.operation === 'transfer') {
     demand(typeof request.lot === 'string' && Object.hasOwn(ALLOWLIST, request.lot), 'EXACT_ALLOWLIST_REQUIRED');
     const rule = ALLOWLIST[request.lot];
@@ -72,10 +75,6 @@ function validateRequest(request) {
     demand(request.source === IDs.w && !request.lot && !request.target && !request.inverseOf && !request.legacyResidential, 'DELIST_SCOPE');
   } else {
     demand(typeof request.inverseOf === 'string' && !request.lot && !request.source && !request.target && !request.legacyResidential, 'INVERSE_SCOPE');
-  }
-  if (request.legacyResidential) {
-    const legacy = request.legacyResidential;
-    demand(typeof legacy === 'object' && typeof legacy.policyRevision === 'string' && legacy.policyRevision.length > 0 && typeof legacy.treatmentDigest === 'string' && /^[a-f0-9]{64}$/.test(legacy.treatmentDigest) && Number.isSafeInteger(legacy.prospectiveUntil), 'EXPLICIT_LEGACY_TREATMENT_REQUIRED');
   }
 }
 function move(state, code, sourceId, targetId, targetIndex) {
@@ -175,7 +174,7 @@ function verifyGates(state, request, plan, envelopes, trust, now) {
   const binding = digest({ request, before: plan.beforeDigest, after: plan.afterDigest, journal: digest(state.journal) });
   const owner = attest(envelopes, 'owner', trust, now, binding);
   demand(owner.authority === 'owner' && owner.operationId === request.operationId && owner.decision === 'GO' && owner.prospectiveOnly === 'existing-unpaid-queued-settled-unchanged', 'OWNER_GO_REQUIRED');
-  demand(digest(owner.legacyResidential ?? null) === digest(request.legacyResidential ?? null), 'LEGACY_OWNER_GATE');
+  demand(owner.legacyResidential == null, 'LEGACY_RESIDENTIAL_OPERATOR_EXCEPTION_RETIRED');
   const scope = attest(envelopes, 'scope', trust, now, binding);
   demand(scope.before === plan.beforeScope && scope.after === plan.afterScope && scope.queryRevision === 'deployed-string-parent/v1' && scope.independentCount === 0, 'SCOPE_PROOF');
   const visibility = attest(envelopes, 'visibility', trust, now, binding);
@@ -204,10 +203,8 @@ function verifyGates(state, request, plan, envelopes, trust, now) {
     const lot = members(plan.after, expected.lot)[0].lot;
     demand(entry.routeInputDigest === digest(lot.routes) && entry.destination === destination && entry.effective === 'future-only', 'WS3_LOT_ROUTE_BINDING');
     requireDigest(entry.proofDigest, 'WS3_CASE_EVIDENCE');
-    if (entry.resolvedOperator !== destination) {
-      const legacy = request.legacyResidential;
-      demand(destination === IDs.dalco && entry.resolvedOperator === IDs.dic && expected.customerClass === 'residential' && legacy && legacy.prospectiveUntil > now && entry.treatment === 'explicit-unchanged-legacy-residential' && entry.treatmentDigest === legacy.treatmentDigest && entry.policyRevision === legacy.policyRevision, 'DIC_MONEY_REFUSED');
-    } else demand(entry.treatment === 'destination-verified', 'WS3_TREATMENT');
+    demand(entry.resolvedOperator === destination, 'DIC_MONEY_REFUSED');
+    demand(entry.treatment === 'destination-verified', 'WS3_TREATMENT');
   }
   // Undoing a transfer needs a fresh proof for the projected SOURCE, never a stale Dalco gate.
   if (request.operation === 'inverse' && plan.previous.operation === 'transfer') {
