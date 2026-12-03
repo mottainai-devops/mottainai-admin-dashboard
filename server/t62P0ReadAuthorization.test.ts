@@ -234,7 +234,7 @@ describe("T62-P0 high-severity read authorization and re-login UX", () => {
         _id: "company-1",
         companyId: "COMPANY-1",
         companyName: "Test Company",
-        operationalLots: [{ lotCode: "LOT-1", lotName: "Test Lot" }],
+        operationalLots: [{ lotCode: "LOT-1", lotName: "Test Lot", hasPaytWebhook: true, hasMonthlyWebhook: true }],
       })
     );
     for (const hiddenField of [

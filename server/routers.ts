@@ -24,6 +24,9 @@ import { adminProcedure, publicProcedure, router, protectedProcedure } from "./_
 import { z } from "zod";
 import * as db from "./db";
 import activeLots from "../shared/active_lots.json";
+import { TRPCError } from "@trpc/server";
+import { applyAdminLotChanges, companyEditRevision, companyEditConflict } from "./services/companyAdminEdits";
+export { mergeOperationalLotsForAdminUpdate } from "./services/companyAdminEdits";
 
 export function serializeCompanyForAdminRead(company: any) {
   if (!company) return null;
@@ -34,9 +37,12 @@ export function serializeCompanyForAdminRead(company: any) {
     companyName: source.companyName,
     companyType: source.companyType,
     active: Boolean(source.active),
+    editRevision: companyEditRevision(source),
     operationalLots: (source.operationalLots || []).map((lot: any) => ({
       lotCode: lot.lotCode,
       lotName: lot.lotName,
+      hasPaytWebhook: Boolean(lot.paytWebhook?.trim()),
+      hasMonthlyWebhook: Boolean(lot.monthlyWebhook?.trim()),
     })),
     paystackSetupStatus: source.paystackSetupStatus,
     paystackSubaccountCode: source.paystackSubaccountCode,
@@ -44,32 +50,6 @@ export function serializeCompanyForAdminRead(company: any) {
     paystackSplitCodeCommercial: source.paystackSplitCodeCommercial,
     paystackPercentageCharge: source.paystackPercentageCharge,
   };
-}
-
-export function mergeOperationalLotsForAdminUpdate(
-  requestedLots: Array<{
-    lotCode: string;
-    lotName: string;
-    paytWebhook?: string;
-    monthlyWebhook?: string;
-  }>,
-  existingLots: Array<{
-    lotCode: string;
-    lotName: string;
-    paytWebhook?: string;
-    monthlyWebhook?: string;
-  }>
-) {
-  const existingLotByCode = new Map(existingLots.map(lot => [lot.lotCode, lot]));
-  return requestedLots.map(lot => {
-    const existingLot = existingLotByCode.get(lot.lotCode);
-    return {
-      lotCode: lot.lotCode,
-      lotName: lot.lotName,
-      paytWebhook: lot.paytWebhook || existingLot?.paytWebhook || "",
-      monthlyWebhook: lot.monthlyWebhook || existingLot?.monthlyWebhook || "",
-    };
-  });
 }
 
 export const appRouter = router({
@@ -128,15 +108,15 @@ export const appRouter = router({
         companyName: z.string(),
         pin: z.string().min(4).max(6),
         operationalLots: z.array(z.object({
-          lotCode: z.string(),
-          lotName: z.string(),
-          paytWebhook: z.string(),
-          monthlyWebhook: z.string(),
+          lotCode: z.string().trim().min(1),
+          lotName: z.string().trim().min(1),
+          paytWebhook: z.string().trim().min(1),
+          monthlyWebhook: z.string().trim().min(1),
         })),
       }))
       .mutation(async ({ input }) => {
         const company = await db.createCompany(input);
-        return company;
+        return serializeCompanyForAdminRead(company);
       }),
     
     update: adminProcedure
@@ -151,27 +131,36 @@ export const appRouter = router({
           paytWebhook: z.string().optional(),
           monthlyWebhook: z.string().optional(),
         })).optional(),
+        lotChanges: z.object({
+          expectedRevision: z.string().regex(/^[a-f0-9]{64}$/),
+          removeLotCodes: z.array(z.string().trim().min(1)),
+          upsertLots: z.array(z.object({
+            lotCode: z.string().trim().min(1),
+            lotName: z.string().trim().min(1),
+            paytWebhook: z.string().optional(),
+            monthlyWebhook: z.string().optional(),
+          })),
+        }).optional(),
         active: z.boolean().optional(),
         companyType: z.enum(['franchisor', 'franchisee', 'independent']).optional(),
         parentCompanyId: z.string().nullable().optional(),
       }))
       .mutation(async ({ input }) => {
-        const { id, operationalLots, ...baseUpdateData } = input;
-        let updateData: any = baseUpdateData;
-
-        if (operationalLots) {
+        const { id, operationalLots, lotChanges, ...baseUpdateData } = input;
+        // Never accept an unversioned browser snapshot as membership authority.
+        if (operationalLots !== undefined) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Reopen the company editor to use guarded lot edits." });
+        }
+        if (lotChanges) {
           const existingCompany = await db.getCompanyById(id);
-
-          updateData = {
-            ...baseUpdateData,
-            operationalLots: mergeOperationalLotsForAdminUpdate(
-              operationalLots,
-              existingCompany?.operationalLots || []
-            ),
-          };
+          if (!existingCompany) throw new TRPCError({ code: "NOT_FOUND", message: "Company not found." });
+          const nextLots = applyAdminLotChanges(existingCompany, lotChanges);
+          const company = await db.updateCompanyForAdminEdit(id, baseUpdateData, existingCompany, nextLots);
+          if (!company) throw companyEditConflict();
+          return serializeCompanyForAdminRead(company);
         }
 
-        const company = await db.updateCompany(id, updateData);
+        const company = await db.updateCompany(id, baseUpdateData);
         return serializeCompanyForAdminRead(company);
       }),
     

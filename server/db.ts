@@ -117,6 +117,31 @@ export async function updateCompany(
   }
 }
 
+/** Edit-only CAS: compare fresh protected lots, including routes, not a client array.
+ * $literal avoids interpreting stored values as Mongo expressions. The exact
+ * before-state predicate also catches writers that did not update updatedAt.
+ */
+export async function updateCompanyForAdminEdit(
+  id: string,
+  data: Parameters<typeof updateCompany>[1],
+  before: ICompany,
+  operationalLots: ICompany['operationalLots']
+): Promise<ICompany | null> {
+  await connectToMongoDB();
+  const source = before.toObject();
+  return Company.findOneAndUpdate(
+    {
+      _id: id,
+      $expr: { $and: [
+        { $eq: [{ $ifNull: ['$updatedAt', null] }, { $literal: source.updatedAt ?? null }] },
+        { $eq: [{ $ifNull: ['$operationalLots', []] }, { $literal: source.operationalLots || [] }] },
+      ] },
+    },
+    { $set: { ...data, operationalLots, updatedAt: new Date() } },
+    { new: true }
+  );
+}
+
 export async function deleteCompany(id: string): Promise<boolean> {
   try {
     await connectToMongoDB();
