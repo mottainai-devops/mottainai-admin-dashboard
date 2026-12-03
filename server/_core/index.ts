@@ -1,3 +1,4 @@
+import { createAdmissionMiddleware } from '../../ops/r56-mover/http-admission.mjs';
 import "dotenv/config";
 import express from "express";
 import cookieParser from "cookie-parser";
@@ -44,6 +45,8 @@ async function startServer() {
   }
 
   const app = express();
+  // Candidate intentionally HOLDs all ingress until trusted runtime and writer adoption are reviewed.
+  app.use(createAdmissionMiddleware(undefined));
   const server = createServer(app);
   
   // CRITICAL: Parse cookies before any routes

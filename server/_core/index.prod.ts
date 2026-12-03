@@ -1,3 +1,4 @@
+import { createAdmissionMiddleware } from '../../ops/r56-mover/http-admission.mjs';
 import express from "express";
 import { createServer } from "http";
 import net from "net";
@@ -44,6 +45,8 @@ async function findAvailablePort(startPort: number = 3000): Promise<number> {
 
 async function startServer() {
   const app = express();
+  // Candidate intentionally HOLDs all ingress until trusted runtime and writer adoption are reviewed.
+  app.use(createAdmissionMiddleware(undefined));
   const server = createServer(app);
   // Configure body parser with larger size limit for file uploads
   app.use(express.json({ limit: "50mb" }));
