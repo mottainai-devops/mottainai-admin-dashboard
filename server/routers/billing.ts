@@ -9,6 +9,8 @@ import {
   getReconciliation,
 } from '../services/billingAnalytics';
 import { getMongoDb } from '../mongodb';
+import { assertProviderTotal, invoicePreview, paymentRequestFinancials } from '../../shared/billingTerms';
+import { executeInvoiceBatch, invoiceRecordRevision, mongoInvoiceBatchStore, prepareInvoiceBatch, type PreparedBatch } from '../services/persistedInvoiceBatch';
 
 // ============================================================
 // In-memory job store for batch reinvoice jobs
@@ -37,6 +39,9 @@ export function serializeBatchReinvoicePreviewRecord(record: any, customer: any)
     splitCode: record.splitCode,
     createdAt: record.createdAt,
     isMonthly: record.isMonthly,
+    month: record.month,
+    ...invoicePreview(record),
+    invoiceRevision: invoiceRecordRevision(record),
     customerName: customer?.fullName || 'Unknown',
     hasValidEmail: !!(email && !email.includes('null') && email.includes('@')),
     hasValidPhone: !!(phone && phone.length >= 7),
@@ -111,128 +116,43 @@ async function getOrCreateCustomer(email: string, fullName: string, phone?: stri
   return created.customer_code;
 }
 
-/** Create a Paystack payment request (invoice) for a single billing record */
-async function createPaystackInvoice(opts: {
-  customerCode: string;
-  buildingId: string;
-  nameBin: string;
-  amount: number;   // in Naira (kobo conversion done here)
-  quantity: number;
-  splitCode?: string;
-}): Promise<{ id: string; invoice_number: string; offline_reference: string }> {
-  const { customerCode, buildingId, nameBin, amount, quantity, splitCode } = opts;
-  const perUnitKobo = Math.round((amount / Math.max(quantity, 1)) * 100);
-  const vatKobo = Math.round(amount * 0.075 * 100);
-
-  const body: any = {
-    customer: customerCode,
-    description: `Waste Disposal Service — Customer ID: ${buildingId || 'N/A'}`,
-    line_items: [
-      { name: nameBin || 'Waste Disposal', amount: perUnitKobo, quantity: Math.max(quantity, 1) },
-    ],
-    tax: [{ name: 'VAT', amount: vatKobo }],
-    send_notification: true,
-    due_date: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-  };
-  if (splitCode) body.split_code = splitCode;
-
-  return await paystackRequest('POST', '/paymentrequest', body);
-}
-
 /** Sleep helper for rate limiting */
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 // ============================================================
 // Background batch processor
 // ============================================================
-async function processBatchInBackground(jobId: string, recordIds: string[], dryRun: boolean) {
+async function processBatchInBackground(jobId: string, batch: PreparedBatch) {
   const job = batchJobStore[jobId];
   const db = await getMongoDb();
   const { ObjectId } = await import('mongodb');
-
-  for (const recordId of recordIds) {
-    let buildingId = '';
-    try {
-      // Fetch the billing record
-      let oid: any;
-      try { oid = new ObjectId(recordId); } catch { throw new Error('Invalid ObjectId'); }
-
-      const record = await db.collection('monthlybilldatas').findOne({ _id: oid });
-      if (!record) { job.skipped++; job.processed++; continue; }
-
-      buildingId = record.buildingId || '';
-
-      // Skip if already invoiced (idempotency guard)
-      if (record.transcationId && record.transcationId !== '000') {
-        job.skipped++;
-        job.processed++;
-        continue;
-      }
-
-      // Skip zero-amount records
-      if (!record.amount || record.amount <= 0) {
-        job.skipped++;
-        job.processed++;
-        continue;
-      }
-
-      if (dryRun) {
-        // Dry run — just count as success without calling Paystack
-        job.success++;
-        job.processed++;
-        continue;
-      }
-
-      // Fetch customer info
-      const userId = record.userId;
+  const store = mongoInvoiceBatchStore(db.collection('monthlybilldatas'), id => new ObjectId(id));
+  await executeInvoiceBatch(store, batch, async ({ record, plan }) => {
+      // Customer contact lookup is not price/class evidence.
       let customerName = 'Unknown Customer';
-      let customerEmail = 'billing@mottainai.africa';
+      let customerEmail = '';
       let customerPhone: string | undefined;
-
-      if (userId) {
+      if (record.userId) {
         try {
-          const custOid = new ObjectId(userId.toString());
+          const custOid = new ObjectId(record.userId.toString());
           const cust = await db.collection('customerdatas').findOne({ _id: custOid });
           if (cust) {
             customerName = cust.fullName || 'Unknown Customer';
-            customerEmail = cust.email || 'billing@mottainai.africa';
+            customerEmail = cust.email || '';
             customerPhone = cust.phone || undefined;
           }
         } catch { /* use defaults */ }
       }
-
-      // Get or create Paystack customer
       const customerCode = await getOrCreateCustomer(customerEmail, customerName, customerPhone);
-
-      // Create Paystack invoice
-      const invoice = await createPaystackInvoice({
-        customerCode,
-        buildingId,
-        nameBin: record.nameBin || 'Waste Disposal',
-        amount: record.amount,
-        quantity: record.quantity || 1,
-        splitCode: record.splitCode || undefined,
+      const invoice = await paystackRequest('POST', '/paymentrequest', {
+        ...paymentRequestFinancials(plan), customer: customerCode, send_notification: false,
       });
-
-      // Update the billing record with the invoice ID
-      await db.collection('monthlybilldatas').updateOne(
-        { _id: oid },
-        { $set: { transcationId: String(invoice.id), updatedAt: new Date() } }
-      );
-
-      job.success++;
-      job.processed++;
-
-      // Rate limit: ~1 invoice per 1.5 seconds
+      assertProviderTotal(invoice, plan);
       await sleep(1500);
-
-    } catch (err: any) {
-      job.failed++;
-      job.processed++;
-      job.errors.push({ id: recordId, buildingId, error: err.message || String(err) });
-    }
-  }
-
+      return invoice?.id != null ? String(invoice.id) : '';
+  }, outcome => { job[outcome]++; job.processed++; }, async transactionId => {
+    await paystackRequest('POST', `/paymentrequest/notify/${encodeURIComponent(transactionId)}`);
+  });
   job.status = 'completed';
 }
 
@@ -416,6 +336,7 @@ export const billingRouter = router({
       return {
         total,
         totalAmount,
+        amountLabel: 'Persisted pre-tax unit amounts; use validated invoice totals for issuance',
         page,
         pages: Math.ceil(total / limit),
         records: enriched,
@@ -438,18 +359,25 @@ export const billingRouter = router({
       z.object({
         recordIds: z.array(z.string()).min(1).max(100),
         dryRun: z.boolean().default(false),
+        expectedTotalKobo: z.number().int().positive(),
+        expectedRevisions: z.record(z.string(), z.string().regex(/^[a-f0-9]{64}$/)),
       })
     )
     .mutation(async ({ input }) => {
       const jobId = `batch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const db = await getMongoDb();
+      const { ObjectId } = await import('mongodb');
+      const store = mongoInvoiceBatchStore(db.collection('monthlybilldatas'), id => new ObjectId(id));
+      const batch = await prepareInvoiceBatch(store, input.recordIds, jobId, input.dryRun,
+        { totalKobo: input.expectedTotalKobo, revisions: input.expectedRevisions });
 
       // Initialise job record
       batchJobStore[jobId] = {
-        status: 'running',
+        status: input.dryRun ? 'completed' : 'running',
         startedAt: new Date(),
         total: input.recordIds.length,
-        processed: 0,
-        success: 0,
+        processed: input.dryRun ? input.recordIds.length : 0,
+        success: input.dryRun ? input.recordIds.length : 0,
         failed: 0,
         skipped: 0,
         dryRun: input.dryRun,
@@ -457,7 +385,7 @@ export const billingRouter = router({
       };
 
       // Fire-and-forget background processing
-      processBatchInBackground(jobId, input.recordIds, input.dryRun).catch(err => {
+      if (!input.dryRun) processBatchInBackground(jobId, batch).catch(err => {
         const job = batchJobStore[jobId];
         if (job) {
           job.status = 'failed';
@@ -470,6 +398,7 @@ export const billingRouter = router({
         jobId,
         total: input.recordIds.length,
         dryRun: input.dryRun,
+        totalAmount: batch.totalKobo / 100,
         message: input.dryRun
           ? `Dry run started for ${input.recordIds.length} records`
           : `Batch job started for ${input.recordIds.length} records`,

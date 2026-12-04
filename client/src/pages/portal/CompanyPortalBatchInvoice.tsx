@@ -15,7 +15,7 @@ import { Zap, ChevronLeft, ChevronRight, CheckSquare, Square, Loader2, AlertCirc
 import { toast } from 'sonner';
 
 function formatNaira(amount: number) {
-  return `₦${amount.toLocaleString('en-NG')}`;
+  return `₦${amount.toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
 export default function CompanyPortalBatchInvoice() {
@@ -26,6 +26,9 @@ export default function CompanyPortalBatchInvoice() {
   const [showConfirm, setShowConfirm] = useState(false);
   const [isDryRun, setIsDryRun] = useState(false);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
+
+  // Keep confirmation total complete and page-scoped.
+  useEffect(() => { setSelected(new Set()); }, [page]);
 
   if (!isAuthenticated) { navigate('/company-portal'); return null; }
 
@@ -56,7 +59,7 @@ export default function CompanyPortalBatchInvoice() {
   }, [jobStatus?.status]);
 
   const records = data?.records || [];
-  const pageIds = records.map((r: any) => r._id);
+  const pageIds = records.filter((r: any) => r.eligible).map((r: any) => r._id);
   const allPageSelected = pageIds.length > 0 && pageIds.every((id: string) => selected.has(id));
 
   const toggleAll = () => {
@@ -79,7 +82,9 @@ export default function CompanyPortalBatchInvoice() {
 
   const selectedAmount = records
     .filter((r: any) => selected.has(r._id))
-    .reduce((sum: number, r: any) => sum + (r.amount || 0), 0);
+    .reduce((sum: number, r: any) => sum + Math.round((r.invoiceTotal || 0) * 100), 0) / 100;
+  const selectionReady = selected.size > 0 && records.filter((r: any) => selected.has(r._id)).length === selected.size &&
+    records.filter((r: any) => selected.has(r._id)).every((r: any) => r.eligible && r.invoiceTotal !== null);
 
   const handleRun = async (dryRun: boolean) => {
     setIsDryRun(dryRun);
@@ -87,12 +92,15 @@ export default function CompanyPortalBatchInvoice() {
   };
 
   const handleConfirm = async () => {
+    if (!selectionReady) return;
     setShowConfirm(false);
     try {
       const result = await triggerMutation.mutateAsync({
         portalToken: token!,
         recordIds: Array.from(selected),
         dryRun: isDryRun,
+        expectedTotalKobo: Math.round(selectedAmount * 100),
+        expectedRevisions: Object.fromEntries(records.filter((r: any) => selected.has(r._id)).map((r: any) => [r._id, r.invoiceRevision])),
       });
       if (isDryRun) {
         toast.success(`Dry Run: ${(result as any).eligible} records eligible for ${formatNaira((result as any).totalAmount)}`);
@@ -119,8 +127,9 @@ export default function CompanyPortalBatchInvoice() {
             <p className="text-2xl font-bold text-amber-400">{data?.total?.toLocaleString() ?? '—'}</p>
           </div>
           <div className="bg-gray-900 border border-gray-800 rounded-xl p-4">
-            <p className="text-xs text-gray-500 uppercase tracking-wider mb-1">Total Outstanding</p>
+            <p className="text-xs text-gray-500 uppercase tracking-wider mb-1">Stored Unit Amounts</p>
             <p className="text-2xl font-bold text-red-400">{data ? formatNaira(data.totalAmount) : '—'}</p>
+            <p className="text-xs text-gray-500">Pre-tax unit sum, not invoice total</p>
           </div>
           <div className="bg-gray-900 border border-gray-800 rounded-xl p-4">
             <p className="text-xs text-gray-500 uppercase tracking-wider mb-1">Selected</p>
@@ -169,7 +178,7 @@ export default function CompanyPortalBatchInvoice() {
             variant="outline"
             size="sm"
             onClick={() => handleRun(true)}
-            disabled={selected.size === 0 || !!activeJobId}
+            disabled={!selectionReady || !!activeJobId}
             className="border-gray-700 text-gray-300 hover:bg-gray-800"
           >
             Dry Run ({selected.size})
@@ -177,7 +186,7 @@ export default function CompanyPortalBatchInvoice() {
           <Button
             size="sm"
             onClick={() => handleRun(false)}
-            disabled={selected.size === 0 || !!activeJobId}
+            disabled={!selectionReady || !!activeJobId}
             className="bg-emerald-600 hover:bg-emerald-500 text-white"
           >
             <Zap className="w-4 h-4 mr-1" />
@@ -200,7 +209,7 @@ export default function CompanyPortalBatchInvoice() {
                     </button>
                   </th>
                   <th className="text-left px-4 py-3 text-xs font-semibold text-gray-500 uppercase tracking-wider">Customer</th>
-                  <th className="text-left px-4 py-3 text-xs font-semibold text-gray-500 uppercase tracking-wider">Amount</th>
+                  <th className="text-left px-4 py-3 text-xs font-semibold text-gray-500 uppercase tracking-wider">Invoice Total (incl. tax)</th>
                   <th className="text-left px-4 py-3 text-xs font-semibold text-gray-500 uppercase tracking-wider">Split Code</th>
                   <th className="text-left px-4 py-3 text-xs font-semibold text-gray-500 uppercase tracking-wider">Bin Type</th>
                   <th className="text-left px-4 py-3 text-xs font-semibold text-gray-500 uppercase tracking-wider">Date</th>
@@ -225,6 +234,7 @@ export default function CompanyPortalBatchInvoice() {
                     <tr key={r._id} className={`hover:bg-gray-800/50 transition-colors ${selected.has(r._id) ? 'bg-emerald-950/10' : ''}`}>
                       <td className="px-4 py-3">
                         <Checkbox
+                          disabled={!r.eligible}
                           checked={selected.has(r._id)}
                           onCheckedChange={() => toggle(r._id)}
                           className="border-gray-600"
@@ -234,9 +244,10 @@ export default function CompanyPortalBatchInvoice() {
                         <p className="font-medium text-white text-xs">{r.customerName || r.fullName || '—'}</p>
                         <p className="text-xs text-gray-500">{r.email || ''}</p>
                       </td>
-                      <td className="px-4 py-3 font-semibold text-white">{formatNaira(r.amount || 0)}</td>
+                      <td className="px-4 py-3 font-semibold text-white">{r.invoiceTotal === null ? 'Held' : formatNaira(r.invoiceTotal)}
+                        {r.holdReason && <p className="text-xs text-amber-400">{r.holdReason}</p>}</td>
                       <td className="px-4 py-3 font-mono text-xs text-gray-400">{r.splitCode || '—'}</td>
-                      <td className="px-4 py-3 text-xs text-gray-400">{r.binType || r.bin_type || '—'}</td>
+                      <td className="px-4 py-3 text-xs text-gray-400">{r.nameBin || '—'}</td>
                       <td className="px-4 py-3 text-xs text-gray-400">
                         {r.createdAt ? new Date(r.createdAt).toLocaleDateString() : '—'}
                       </td>
@@ -273,7 +284,7 @@ export default function CompanyPortalBatchInvoice() {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel className="border-gray-700 text-gray-300 hover:bg-gray-800">Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={handleConfirm} className={isDryRun ? 'bg-gray-700 hover:bg-gray-600' : 'bg-emerald-600 hover:bg-emerald-500'}>
+            <AlertDialogAction onClick={handleConfirm} disabled={!selectionReady} className={isDryRun ? 'bg-gray-700 hover:bg-gray-600' : 'bg-emerald-600 hover:bg-emerald-500'}>
               {isDryRun ? 'Run Dry Run' : 'Confirm & Send'}
             </AlertDialogAction>
           </AlertDialogFooter>

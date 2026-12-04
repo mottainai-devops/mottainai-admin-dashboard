@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useRef, useEffect } from "react";
 import { Header } from "@/components/Header";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -50,8 +50,8 @@ function formatCurrency(amount: number) {
   return new Intl.NumberFormat("en-NG", {
     style: "currency",
     currency: "NGN",
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 0,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
   }).format(amount);
 }
 
@@ -68,6 +68,11 @@ type PreviewRecord = {
   _id: string;
   buildingId: string;
   amount: number;
+  invoiceTotal: number | null;
+  invoiceRevision: string | null;
+  eligible: boolean;
+  holdReason: string | null;
+  billingMonth: string | null;
   quantity: number;
   nameBin: string;
   splitCode: string;
@@ -87,6 +92,9 @@ export default function BatchReinvoice() {
 
   // Selection
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+
+  // Selection is page/filter scoped; never display a partial cross-page total.
+  useEffect(() => { setSelectedIds(new Set()); }, [page, splitCode, dateFrom, dateTo]);
 
   // Job tracking
   const [jobId, setJobId] = useState<string | null>(null);
@@ -150,10 +158,11 @@ export default function BatchReinvoice() {
 
   const handleSelectAll = () => {
     if (!data?.records) return;
-    if (selectedIds.size === data.records.length) {
+    const eligibleRecords = data.records.filter((r: PreviewRecord) => r.eligible);
+    if (selectedIds.size === eligibleRecords.length) {
       setSelectedIds(new Set());
     } else {
-      setSelectedIds(new Set(data.records.map((r: PreviewRecord) => r._id)));
+      setSelectedIds(new Set(eligibleRecords.map((r: PreviewRecord) => r._id)));
     }
   };
 
@@ -172,15 +181,20 @@ export default function BatchReinvoice() {
   };
 
   const handleConfirm = () => {
+    if (!selectionReady) return;
     setShowConfirm(false);
     triggerMutation.mutate({
       recordIds: Array.from(selectedIds),
       dryRun: isDryRun,
+      expectedTotalKobo: Math.round(selectedAmount * 100),
+      expectedRevisions: Object.fromEntries(selectedRecords.map((r: PreviewRecord) => [r._id, r.invoiceRevision!])),
     });
   };
 
   const selectedRecords = data?.records?.filter((r: PreviewRecord) => selectedIds.has(r._id)) || [];
-  const selectedAmount = selectedRecords.reduce((sum: number, r: PreviewRecord) => sum + (r.amount || 0), 0);
+  const selectedAmount = selectedRecords.reduce((sum: number, r: PreviewRecord) => sum + Math.round((r.invoiceTotal || 0) * 100), 0) / 100;
+  const selectionReady = selectedIds.size > 0 && selectedRecords.length === selectedIds.size &&
+    selectedRecords.every((r: PreviewRecord) => r.eligible && r.invoiceTotal !== null);
 
   const progressPct = jobStatus
     ? Math.round(((jobStatus.success + jobStatus.failed + jobStatus.skipped) / Math.max(jobStatus.total, 1)) * 100)
@@ -198,7 +212,7 @@ export default function BatchReinvoice() {
           </div>
           <p className="text-muted-foreground text-sm">
             Create Paystack invoices for yet-to-bill records (positive amount, no invoice issued).
-            Select records below, then run the batch. Rate-limited to ~1 invoice per 1.5 seconds.
+            Only records with complete persisted billing terms can be selected. The entire selection is validated before issuance. Rate-limited to ~1 invoice per 1.5 seconds.
           </p>
         </div>
 
@@ -217,13 +231,13 @@ export default function BatchReinvoice() {
           </Card>
           <Card>
             <CardHeader className="pb-2">
-              <CardTitle className="text-sm font-medium text-muted-foreground">Total Amount</CardTitle>
+              <CardTitle className="text-sm font-medium text-muted-foreground">Stored Unit Amounts</CardTitle>
             </CardHeader>
             <CardContent>
               <div className="text-2xl font-bold text-amber-600">
                 {isLoading ? "…" : formatCurrency(data?.totalAmount ?? 0)}
               </div>
-              <div className="text-xs text-muted-foreground mt-1">unbilled revenue</div>
+              <div className="text-xs text-muted-foreground mt-1">pre-tax unit sum, not invoice total</div>
             </CardContent>
           </Card>
           <Card>
@@ -324,7 +338,7 @@ export default function BatchReinvoice() {
             variant="outline"
             size="sm"
             onClick={() => handleRunBatch(true)}
-            disabled={selectedIds.size === 0 || triggerMutation.isPending || isPolling}
+            disabled={!selectionReady || triggerMutation.isPending || isPolling}
           >
             <Eye className="h-4 w-4 mr-1" />
             Dry Run ({selectedIds.size})
@@ -332,7 +346,7 @@ export default function BatchReinvoice() {
           <Button
             size="sm"
             onClick={() => handleRunBatch(false)}
-            disabled={selectedIds.size === 0 || triggerMutation.isPending || isPolling}
+            disabled={!selectionReady || triggerMutation.isPending || isPolling}
             className="bg-amber-600 hover:bg-amber-700 text-white"
           >
             <Play className="h-4 w-4 mr-1" />
@@ -354,7 +368,7 @@ export default function BatchReinvoice() {
                     <TableHead className="w-10">
                       <input
                         type="checkbox"
-                        checked={!!(data?.records?.length && selectedIds.size === data.records.length)}
+                        checked={!!(data?.records?.some((r: PreviewRecord) => r.eligible) && data.records.filter((r: PreviewRecord) => r.eligible).every((r: PreviewRecord) => selectedIds.has(r._id)))}
                         onChange={handleSelectAll}
                         className="rounded"
                       />
@@ -363,7 +377,7 @@ export default function BatchReinvoice() {
                     <TableHead>Customer</TableHead>
                     <TableHead>Contact</TableHead>
                     <TableHead>Bin Type</TableHead>
-                    <TableHead className="text-right">Amount</TableHead>
+                    <TableHead className="text-right">Invoice Total (incl. tax)</TableHead>
                     <TableHead>Split Code</TableHead>
                     <TableHead>Date</TableHead>
                   </TableRow>
@@ -390,6 +404,7 @@ export default function BatchReinvoice() {
                         <TableCell>
                           <input
                             type="checkbox"
+                            disabled={!record.eligible}
                             checked={selectedIds.has(record._id)}
                             onChange={() => handleSelectOne(record._id)}
                             className="rounded"
@@ -427,7 +442,8 @@ export default function BatchReinvoice() {
                           {record.nameBin || "—"}{record.quantity > 1 ? ` ×${record.quantity}` : ""}
                         </TableCell>
                         <TableCell className="text-right font-medium">
-                          {formatCurrency(record.amount)}
+                          {record.invoiceTotal === null ? 'Held' : formatCurrency(record.invoiceTotal)}
+                          {record.holdReason && <div className="text-xs text-amber-700">{record.holdReason}</div>}
                         </TableCell>
                         <TableCell className="text-xs font-mono text-muted-foreground">
                           {record.splitCode ? record.splitCode.slice(-8) : "—"}
@@ -492,7 +508,7 @@ export default function BatchReinvoice() {
                       <li>Take approximately {Math.ceil(selectedIds.size * 1.5 / 60)} minutes to complete</li>
                     </ul>
                     <div className="mt-3 p-2 bg-amber-50 border border-amber-200 rounded text-amber-800 text-xs">
-                      ⚠ This action cannot be undone. Records already invoiced will be skipped automatically.
+                      ⚠ This action cannot be undone. Any issued, queued, unknown or changed record holds the entire batch. No partial selection will be substituted.
                     </div>
                   </>
                 )}
@@ -502,6 +518,7 @@ export default function BatchReinvoice() {
               <Button variant="outline" onClick={() => setShowConfirm(false)}>Cancel</Button>
               <Button
                 onClick={handleConfirm}
+                disabled={!selectionReady}
                 className={isDryRun ? "" : "bg-amber-600 hover:bg-amber-700 text-white"}
               >
                 {isDryRun ? (

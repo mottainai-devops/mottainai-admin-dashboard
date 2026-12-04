@@ -25,6 +25,8 @@ import {
 } from '../services/zohoService';
 import axios from 'axios';
 import mongoose from 'mongoose';
+import { assertProviderTotal, invoicePreview, paymentRequestFinancials } from '../../shared/billingTerms';
+import { executeInvoiceBatch, invoiceRecordRevision, mongoInvoiceBatchStore, prepareInvoiceBatch, type PreparedBatch } from '../services/persistedInvoiceBatch';
 
 // ─── JWT Helpers ──────────────────────────────────────────────────────────────
 
@@ -114,6 +116,7 @@ async function getCompanyScope(companyId: string) {
 // In-memory batch job store (same pattern as billing.ts)
 const portalBatchJobs = new Map<string, {
   status: 'running' | 'done' | 'failed';
+  companyId: string;
   total: number;
   processed: number;
   success: number;
@@ -307,7 +310,7 @@ export const companyPortalRouter = router({
       page: z.number().min(1).default(1),
       limit: z.number().min(1).max(100).default(50),
       status: z.enum(['all', 'billed', 'yet_to_bill']).default('all'),
-      month: z.string().optional(), // e.g. "2025-12"
+      month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional(),
     }))
     .query(async ({ input }) => {
       const { companyId } = await verifyPortalToken(input.portalToken);
@@ -316,12 +319,7 @@ export const companyPortalRouter = router({
       const filter: any = { splitCode: { $in: splitCodes } };
       if (input.status === 'billed') filter.transcationId = { $nin: ['000', null, ''] };
       if (input.status === 'yet_to_bill') filter.transcationId = '000';
-      if (input.month) {
-        const [year, month] = input.month.split('-').map(Number);
-        const start = new Date(year, month - 1, 1);
-        const end = new Date(year, month, 1);
-        filter.createdAt = { $gte: start, $lt: end };
-      }
+      if (input.month) filter.month = input.month;
 
       const skip = (input.page - 1) * input.limit;
       const [records, total] = await Promise.all([
@@ -359,9 +357,10 @@ export const companyPortalRouter = router({
       ]);
 
       return {
-        records,
+        records: records.map(record => ({ ...record, ...invoicePreview(record), invoiceRevision: invoiceRecordRevision(record) })),
         total,
         totalAmount: totalAmountResult[0]?.total || 0,
+        amountLabel: 'Persisted pre-tax unit amounts; use validated invoice totals for issuance',
         page: input.page,
         totalPages: Math.ceil(total / input.limit),
       };
@@ -371,37 +370,36 @@ export const companyPortalRouter = router({
     .input(portalTokenSchema.extend({
       recordIds: z.array(z.string()).min(1).max(100),
       dryRun: z.boolean().default(false),
+      expectedTotalKobo: z.number().int().positive(),
+      expectedRevisions: z.record(z.string(), z.string().regex(/^[a-f0-9]{64}$/)),
     }))
     .mutation(async ({ input }) => {
       const { companyId } = await verifyPortalToken(input.portalToken);
       const { splitCodes } = await getCompanyScope(companyId);
 
-      // Verify all records belong to this company
-      const records = await MonthlyBillData.find({
-        _id: { $in: input.recordIds.map((id) => new mongoose.Types.ObjectId(id)) },
-        splitCode: { $in: splitCodes },
-        transcationId: '000',
-      }).lean();
-
-      if (records.length === 0) {
-        throw new TRPCError({ code: 'BAD_REQUEST', message: 'No eligible records found for this company.' });
+      // Load every selection in company scope: no eligible-subset substitution.
+      const store = mongoInvoiceBatchStore(MonthlyBillData.collection,
+        id => new mongoose.Types.ObjectId(id), { splitCode: { $in: splitCodes } });
+      const selectedRecords = await store.load(input.recordIds);
+      for (const record of selectedRecords) {
+        if ((record.splitCode || '').toUpperCase().includes('LASIKA06') ||
+          (record.lotCode || '').toUpperCase().includes('LASIKA06')) {
+          throw new TRPCError({ code: 'BAD_REQUEST', message: 'Entire batch held: selected issuer is excluded' });
+        }
       }
-
+      const jobId = `portal-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const batch = await prepareInvoiceBatch(store, input.recordIds, jobId, input.dryRun,
+        { totalKobo: input.expectedTotalKobo, revisions: input.expectedRevisions });
       if (input.dryRun) {
-        const totalAmount = records.reduce((sum, r) => sum + ((r as any).amount || 0), 0);
-        return {
-          dryRun: true,
-          eligible: records.length,
-          totalAmount,
-          message: `Dry run: ${records.length} records would be invoiced for ₦${totalAmount.toLocaleString()}`,
-        };
+        return { dryRun: true, eligible: batch.invoices.length, totalAmount: batch.totalKobo / 100,
+          message: 'Dry run validated all selected persisted invoices; no provider calls' };
       }
 
       // Start background job
-      const jobId = `portal-${companyId}-${Date.now()}`;
       portalBatchJobs.set(jobId, {
         status: 'running',
-        total: records.length,
+        companyId,
+        total: batch.invoices.length,
         processed: 0,
         success: 0,
         failed: 0,
@@ -411,23 +409,23 @@ export const companyPortalRouter = router({
       });
 
       // Fire and forget
-      processBatchInBackground(jobId, records, companyId).catch((err) => {
+      processBatchInBackground(jobId, batch, splitCodes).catch((err) => {
         const job = portalBatchJobs.get(jobId);
         if (job) {
           job.status = 'failed';
-          job.errors.push(err.message);
+          job.errors.push('Batch held; review persisted evidence and reconcile any uncertain provider outcome');
         }
       });
 
-      return { jobId, total: records.length, dryRun: false };
+      return { jobId, total: batch.invoices.length, totalAmount: batch.totalKobo / 100, dryRun: false };
     }),
 
   getBatchJobStatus: publicProcedure
     .input(portalTokenSchema.extend({ jobId: z.string() }))
     .query(async ({ input }) => {
-      await verifyPortalToken(input.portalToken);
       const job = portalBatchJobs.get(input.jobId);
-      if (!job) throw new TRPCError({ code: 'NOT_FOUND', message: 'Job not found' });
+      const { companyId } = await verifyPortalToken(input.portalToken);
+      if (!job || job.companyId !== companyId) throw new TRPCError({ code: 'NOT_FOUND', message: 'Job not found' });
       return job;
     }),
 
@@ -544,77 +542,41 @@ export const companyPortalRouter = router({
 
 async function processBatchInBackground(
   jobId: string,
-  records: any[],
-  companyId: string
+  batch: PreparedBatch,
+  splitCodes: string[]
 ): Promise<void> {
   const job = portalBatchJobs.get(jobId)!;
-  const PAYSTACK_BASE = 'https://api.paystack.co';
   const key = process.env.PAYSTACK_SECRET_KEY;
+  const store = mongoInvoiceBatchStore(MonthlyBillData.collection,
+    id => new mongoose.Types.ObjectId(id), { splitCode: { $in: splitCodes } });
   if (!key) {
-    job.status = 'failed';
-    job.errors.push('PAYSTACK_SECRET_KEY not configured');
-    return;
+    for (const item of batch.invoices) await store.release(item.id, batch.claimId);
+    throw new Error('Invoice provider is not configured');
   }
   const headers = { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' };
-
-  for (const record of records) {
-    try {
-      // Idempotency: skip if already invoiced
-      const current = await MonthlyBillData.findById(record._id).lean();
-      if (!current || (current as any).transcationId !== '000') {
-        job.skipped++;
-        job.processed++;
-        continue;
-      }
-
-      // Skip LASIKA06
-      if ((record.splitCode || '').toUpperCase().includes('LASIKA06') ||
-          (record.lotCode || '').toUpperCase().includes('LASIKA06')) {
-        job.skipped++;
-        job.processed++;
-        continue;
-      }
-
-      const email = record.email || 'billing@mottainai.africa';
-      const fullName = record.customerName || record.fullName || 'Customer';
-
-      // Get or create Paystack customer
-      const customer = await getOrCreateCustomer(email, fullName, record.phone);
-      if (!customer) throw new Error('Could not create Paystack customer');
-
-      // Create invoice
-      const invoiceData: any = {
-        description: `Waste Disposal Service - ${record.month || 'Monthly'}`,
-        line_items: [{ name: record.binType || 'Waste Disposal', amount: (record.amount || 0) * 100, quantity: 1 }],
-        tax: [{ name: 'VAT', amount: Math.round((record.amount || 0) * 0.075 * 100) }],
-        customer: customer.customer_code,
-        send_notification: true,
-        due_date: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-      };
-
-      if (record.splitCode && record.splitCode !== '000') {
-        invoiceData.split_code = record.splitCode;
-      }
-
-      const invoiceResp = await axios.post(`${PAYSTACK_BASE}/paymentrequest`, invoiceData, { headers });
-      if (!invoiceResp.data.status) throw new Error(invoiceResp.data.message);
-
-      const transactionId = invoiceResp.data.data?.request_code || invoiceResp.data.data?.id;
-      await MonthlyBillData.findByIdAndUpdate(record._id, { transcationId: String(transactionId) });
-
-      job.success++;
-    } catch (err: any) {
-      job.failed++;
-      job.errors.push(`${record._id}: ${err.message}`);
-      if (job.errors.length > 20) job.errors = job.errors.slice(-20);
-    } finally {
-      job.processed++;
+  await executeInvoiceBatch(store, batch, async ({ record, plan }) => {
+    // Contact fields only; class and amounts come exclusively from frozen evidence.
+    let contact: any = record;
+    if (record.userId && mongoose.Types.ObjectId.isValid(record.userId)) {
+      const customer = await Customer.collection.findOne({ _id: new mongoose.Types.ObjectId(record.userId) });
+      if (customer) contact = customer;
     }
-
-    // Rate limit: 1 invoice per 1.5 seconds
-    await new Promise((r) => setTimeout(r, 1500));
-  }
-
+    const customer = await getOrCreateCustomer(contact.email || record.email || '',
+      contact.customerName || contact.fullName || record.customerName || 'Customer', contact.phone);
+    if (!customer) throw new Error('Could not create invoice customer');
+    const invoiceData = {
+      ...paymentRequestFinancials(plan), customer: customer.customer_code, send_notification: false,
+    };
+    const response = await axios.post('https://api.paystack.co/paymentrequest', invoiceData, { headers });
+    if (!response.data.status) throw new Error('Invoice request failed');
+    assertProviderTotal(response.data.data, plan);
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    // Keep the established numeric transaction ID field contract.
+    return response.data.data?.id != null ? String(response.data.data.id) : '';
+  }, outcome => { job[outcome]++; job.processed++; }, async transactionId => {
+    const response = await axios.post(`https://api.paystack.co/paymentrequest/notify/${encodeURIComponent(transactionId)}`, {}, { headers });
+    if (!response.data.status) throw new Error('Invoice notification failed; invoice remains issued');
+  });
   job.status = 'done';
   job.completedAt = new Date();
 }
