@@ -11,6 +11,7 @@ import {
 import { getMongoDb } from '../mongodb';
 import { assertProviderTotal, invoicePreview, paymentRequestFinancials } from '../../shared/billingTerms';
 import { executeInvoiceBatch, invoiceRecordRevision, mongoInvoiceBatchStore, prepareInvoiceBatch, type PreparedBatch } from '../services/persistedInvoiceBatch';
+import { resolveInvoicePayer } from '../services/persistedInvoicePayer';
 
 // ============================================================
 // In-memory job store for batch reinvoice jobs
@@ -93,10 +94,9 @@ async function paystackRequest(method: string, path: string, body?: unknown): Pr
 
 /** Find or create a Paystack customer and return their customer_code */
 async function getOrCreateCustomer(email: string, fullName: string, phone?: string): Promise<string> {
-  // Normalise email — fall back to billing address
-  const safeEmail = email && !email.includes('null') && email.includes('@')
-    ? email.toLowerCase().trim()
-    : 'billing@mottainai.africa';
+  // Caller must resolve a real ledger payer before any provider I/O.
+  if (!email || !fullName.trim()) throw new Error('Invoice held: payer is missing');
+  const safeEmail = email.toLowerCase().trim();
 
   // Search for existing customer by email
   try {
@@ -106,7 +106,7 @@ async function getOrCreateCustomer(email: string, fullName: string, phone?: stri
     // Not found — create below
   }
 
-  const nameParts = (fullName || 'Unknown Customer').trim().split(/\s+/);
+  const nameParts = fullName.trim().split(/\s+/);
   const created = await paystackRequest('POST', '/customer', {
     first_name: nameParts[0] || fullName,
     last_name: nameParts.slice(1).join(' ') || nameParts[0],
@@ -128,22 +128,9 @@ async function processBatchInBackground(jobId: string, batch: PreparedBatch) {
   const { ObjectId } = await import('mongodb');
   const store = mongoInvoiceBatchStore(db.collection('monthlybilldatas'), id => new ObjectId(id));
   await executeInvoiceBatch(store, batch, async ({ record, plan }) => {
-      // Customer contact lookup is not price/class evidence.
-      let customerName = 'Unknown Customer';
-      let customerEmail = '';
-      let customerPhone: string | undefined;
-      if (record.userId) {
-        try {
-          const custOid = new ObjectId(record.userId.toString());
-          const cust = await db.collection('customerdatas').findOne({ _id: custOid });
-          if (cust) {
-            customerName = cust.fullName || 'Unknown Customer';
-            customerEmail = cust.email || '';
-            customerPhone = cust.phone || undefined;
-          }
-        } catch { /* use defaults */ }
-      }
-      const customerCode = await getOrCreateCustomer(customerEmail, customerName, customerPhone);
+      const payer = await resolveInvoicePayer(db, record);
+      const customerCode = await getOrCreateCustomer(payer.email, payer.fullName, payer.phone);
+      if (!customerCode) throw new Error('Invoice held: provider customer is missing');
       const invoice = await paystackRequest('POST', '/paymentrequest', {
         ...paymentRequestFinancials(plan), customer: customerCode, send_notification: false,
       });

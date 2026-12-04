@@ -57,19 +57,22 @@ export function validateBillingTerms(raw: any): BillingTerms {
       (t.zohoItemId !== undefined && !text(t.zohoItemId))) return hold();
   if (t.policyVersion === 't64-class-vat-v1' &&
       (t.taxBps !== (t.customerClass === 'commercial' ? 750 : 0) ||
-       t.taxAmountKobo !== (t.taxBps ? commercialVatKobo(t.subtotalKobo) : 0))) return hold();
+       t.taxAmountKobo !== (t.taxBps ? commercialVatKobo(t.subtotalKobo) : 0) ||
+       !text(t.splitCode) || t.splitCode.trim() === '000')) return hold();
   // Legacy tax/rounding is replayed verbatim from audited evidence, not recomputed.
   return structuredClone(t);
 }
 export function planPersistedInvoice(record: any): BillingTerms {
   const t = validateBillingTerms(record.billingTerms);
+  if (record.splitCode != null && typeof record.splitCode !== 'string') return hold();
   if (toKobo(record.amount) !== t.unitAmountKobo || record.quantity !== t.quantity ||
       (record.splitCode || null) !== t.splitCode) return hold();
   if (record.billingMonth != null && record.billingMonth !== t.billingMonth) return hold();
   if (record.month != null && record.month !== t.billingMonth) {
-    const legacyNumericMonth = t.policyVersion === 'legacy-authoritative-v1' &&
-      /^(?:[0-9]|1[01])$/.test(String(record.month));
-    if (!legacyNumericMonth) return hold();
+    // Platform saveData stores a zero-based calendar month alongside YYYY-MM.
+    // The immutable canonical month pins both year and calendar position on ALL policies.
+    const zeroBasedMonth = Number(t.billingMonth.slice(5)) - 1;
+    if (record.month !== zeroBasedMonth && record.month !== String(zeroBasedMonth)) return hold();
   }
   if (record.nameBin != null && record.nameBin !== t.serviceName) return hold();
   for (const field of ['customerClass', 'customerType']) {
@@ -77,16 +80,26 @@ export function planPersistedInvoice(record: any): BillingTerms {
   }
   return t;
 }
+/** State compatibility is deliberately an allowlist, never "anything not paid". */
+export function invoiceReadyState(record: any): boolean {
+  return record.transcationId === '000' &&
+    [undefined, null, '', '000'].includes(record.quickbookInvoices) &&
+    (record.status === false || record.status === 'false') &&
+    [undefined, null, 'queued'].includes(record.billingState);
+}
+export function invoiceEligible(record: any): boolean {
+  // A readiness flag alone is not evidence; legacy absent/null states still need terms.
+  try { planPersistedInvoice(record); } catch { return false; }
+  return invoiceReadyState(record) && record.invoiceIssuance == null;
+}
 export function invoicePreview(record: any) {
   try {
     const plan = planPersistedInvoice(record);
-    const eligible = !record.invoiceIssuance && record.transcationId === '000' &&
-      [undefined, null, '', '000'].includes(record.quickbookInvoices) &&
-      record.status !== 'true' && record.status !== true;
+    const eligible = invoiceEligible(record);
     return { eligible, invoiceTotal: plan.totalKobo / 100,
       subtotal: plan.subtotalKobo / 100, vatAmount: plan.taxAmountKobo / 100,
       customerClass: plan.customerClass, billingMonth: plan.billingMonth,
-      holdReason: eligible ? null : 'Invoice is issued, queued or requires reconciliation' };
+      holdReason: eligible ? null : 'Invoice is held, claimed, issued or requires reconciliation' };
   } catch {
     return { eligible: false, invoiceTotal: null, subtotal: null, vatAmount: null,
       customerClass: null, billingMonth: null, holdReason: 'Review persisted invoice evidence before issuing' };
@@ -102,7 +115,7 @@ export function paymentRequestFinancials(plan: BillingTerms) {
   };
 }
 export function assertProviderTotal(invoice: any, plan: BillingTerms): void {
-  if (invoice?.amount !== undefined && invoice.amount !== plan.totalKobo) {
+  if (!integer(invoice?.amount, 1) || invoice.amount !== plan.totalKobo) {
     throw new Error('Provider total differs from persisted invoice evidence; reconciliation required');
   }
 }

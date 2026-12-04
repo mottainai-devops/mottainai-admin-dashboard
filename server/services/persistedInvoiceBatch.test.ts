@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { assertProviderTotal, commercialVatKobo, invoicePreview, paymentRequestFinancials, planPersistedInvoice, type BillingTerms } from '../../shared/billingTerms';
+import { assertProviderTotal, commercialVatKobo, invoiceEligible, invoiceReadyState, invoicePreview, paymentRequestFinancials, planPersistedInvoice, type BillingTerms } from '../../shared/billingTerms';
 import { executeInvoiceBatch, invoiceRecordRevision, mongoInvoiceBatchStore, prepareInvoiceBatch, type InvoiceBatchStore } from './persistedInvoiceBatch';
 
 function fixture(id = 'synthetic-a', customerClass: 'residential' | 'commercial' = 'residential') {
@@ -21,22 +21,22 @@ function memoryStore(initial: any[]) {
     load: vi.fn(async ids => structuredClone(records.filter(r => ids.includes(r._id)))),
     claim: vi.fn(async (record, claimId) => {
       const current = records.find(r => r._id === record._id);
-      if (!current || current.invoiceIssuance) return false;
+      if (!current || !invoiceEligible(current) || invoiceRecordRevision(current) !== invoiceRecordRevision(record)) return false;
       current.invoiceIssuance = { claimId, phase: 'claimed' }; return true;
     }),
     release: vi.fn(async (id, claimId) => {
       const r = records.find(r => r._id === id);
-      if (r?.invoiceIssuance?.claimId === claimId && r.invoiceIssuance.phase === 'claimed') delete r.invoiceIssuance;
+      if (r?.invoiceIssuance?.claimId === claimId && r.invoiceIssuance.phase === 'claimed' && invoiceReadyState(r)) delete r.invoiceIssuance;
     }),
     markAttempted: vi.fn(async (record, claimId) => {
       const r = records.find(r => r._id === record._id);
-      if (!r || r.invoiceIssuance?.claimId !== claimId) return false;
+      if (!r || r.invoiceIssuance?.claimId !== claimId || !invoiceReadyState(r) || invoiceRecordRevision(r) !== invoiceRecordRevision(record)) return false;
       r.invoiceIssuance.phase = 'uncertain'; return true;
     }),
-    complete: vi.fn(async (id, claimId, transactionId) => {
-      const r = records.find(r => r._id === id);
-      if (!r || r.invoiceIssuance?.claimId !== claimId) return false;
-      r.transcationId = transactionId; r.invoiceIssuance.phase = 'issued'; return true;
+    complete: vi.fn(async (record, claimId, transactionId) => {
+      const r = records.find(r => r._id === record._id);
+      if (!r || r.invoiceIssuance?.claimId !== claimId || !invoiceReadyState(r) || invoiceRecordRevision(r) !== invoiceRecordRevision(record)) return false;
+      r.transcationId = transactionId; r.invoiceIssuance.phase = 'issued'; r.billingState = 'invoiced'; return true;
     }),
   };
   return { store, records };
@@ -170,12 +170,145 @@ describe('source-only whole-batch issuance', () => {
     const updateOne = vi.fn(async () => ({ modifiedCount: 1 }));
     const store = mongoInvoiceBatchStore({ updateOne }, id => id, { companyId: 'synthetic-company' });
     const r = fixture(); await store.claim(r, 'synthetic-job'); await store.markAttempted(r, 'synthetic-job');
-    await store.complete(r._id, 'synthetic-job', 'synthetic-invoice');
+    await store.complete(r, 'synthetic-job', 'synthetic-invoice');
     expect(updateOne.mock.calls[0][0]).toMatchObject({ amount: 500, quantity: 2, splitCode: 'synthetic-split',
-      invoiceIssuance: { $exists: false }, companyId: 'synthetic-company',
-      $expr: { $eq: ['$billingTerms', { $literal: r.billingTerms }] } });
+      invoiceIssuance: null, $and: [{ companyId: 'synthetic-company' }],
+      $expr: { $and: expect.arrayContaining([{ $eq: ['$billingTerms', { $literal: r.billingTerms }] }]) } });
     for (const [, update] of updateOne.mock.calls as any) {
       expect(Object.keys(update.$set || {}).some(key => ['amount', 'quantity', 'splitCode', 'month', 'billingTerms'].includes(key))).toBe(false);
+    }
+  });
+});
+
+describe('Platform monthly saveData compatibility', () => {
+  it.each(['native-monthly', 'survey-monthly'])('%s January/December persisted round trip keeps canonical evidence and zero-based saved month', async source => {
+    for (const billingMonth of ['2026-01', '2026-12']) {
+      for (const customerClass of ['residential', 'commercial'] as const) {
+        const r: any = fixture('synthetic-a', customerClass);
+        Object.assign(r, { month: String(Number(billingMonth.slice(5)) - 1), billingMonth,
+          billingState: 'queued', isMonthly: true, userId: '000000000000000000000003',
+          buildingId: 'SYNTHETIC-BUILDING', billingOwnerCompanyId: 'synthetic-owner' });
+        Object.assign(r.billingTerms, { billingMonth, provenance: `synthetic-${source}` });
+        const original = structuredClone(r);
+        const preview = invoicePreview(r);
+        expect(preview).toMatchObject({ eligible: true, billingMonth });
+        expect(paymentRequestFinancials(planPersistedInvoice(r)).description).toBe(`Waste Disposal Service - ${billingMonth}`);
+        const { store, records } = memoryStore([r]);
+        const batch = await prepareInvoiceBatch(store, [r._id], 'synthetic-job', false,
+          { totalKobo: r.billingTerms.totalKobo, revisions: { [r._id]: invoiceRecordRevision(r)! } });
+        await executeInvoiceBatch(store, batch, vi.fn(async item => {
+          assertProviderTotal({ amount: item.plan.totalKobo }, item.plan);
+          return 'synthetic-invoice';
+        }), vi.fn());
+        expect(records[0].month).toBe(original.month);
+        expect(records[0].billingMonth).toBe(billingMonth);
+        expect(records[0].billingTerms).toEqual(original.billingTerms);
+      }
+    }
+  });
+  it.each(['t64-class-vat-v1', 'legacy-authoritative-v1'])('%s accepts ONLY calendar-matching zero-based or exact canonical month', policyVersion => {
+    for (const billingMonth of ['2026-01', '2026-12']) {
+      for (const month of [Number(billingMonth.slice(5)) - 1, String(Number(billingMonth.slice(5)) - 1), billingMonth]) {
+        const r: any = fixture(); Object.assign(r.billingTerms, { policyVersion, billingMonth });
+        Object.assign(r, { billingMonth, month });
+        expect(planPersistedInvoice(r).billingMonth).toBe(billingMonth);
+      }
+      for (const month of [billingMonth === '2026-01' ? '11' : '0', '12', '-1', '00', '01', '', true, {}, '2025-01']) {
+        const r: any = fixture(); Object.assign(r.billingTerms, { policyVersion, billingMonth });
+        Object.assign(r, { billingMonth, month });
+        expect(() => planPersistedInvoice(r)).toThrow();
+      }
+    }
+  });
+  it('numeric month never masks a contradictory saved canonical billing month', () => {
+    const r: any = fixture(); Object.assign(r, { month: '0', billingMonth: '2026-12' });
+    expect(() => planPersistedInvoice(r)).toThrow();
+  });
+  it.each([null, '000', '', undefined])('new policy cannot issue with absent/sentinel recipient %s', splitCode => {
+    const r: any = fixture(); r.splitCode = splitCode; r.billingTerms.splitCode = splitCode;
+    expect(invoicePreview(r).eligible).toBe(false);
+  });
+  it('audited historical true no-split is preserved without inventing a current recipient', () => {
+    const r: any = fixture(); r.splitCode = null;
+    Object.assign(r.billingTerms, { policyVersion: 'legacy-authoritative-v1', splitCode: null });
+    expect(invoicePreview(r).eligible).toBe(true);
+    expect(paymentRequestFinancials(planPersistedInvoice(r))).not.toHaveProperty('split_code');
+    r.splitCode = 'synthetic-original-split';
+    expect(() => planPersistedInvoice(r)).toThrow();
+    for (const splitCode of [false, 0, {}, []]) {
+      r.splitCode = splitCode; expect(() => planPersistedInvoice(r)).toThrow();
+    }
+  });
+  it.each([undefined, null, {}, { amount: undefined }, { amount: null }, { amount: '100000' }, { amount: NaN }, { amount: 100001 }])('provider must return an explicit exact integer total: %j', invoice => {
+    expect(() => assertProviderTotal(invoice, planPersistedInvoice(fixture()))).toThrow();
+  });
+});
+
+describe('Platform state allowlist and concurrent holds', () => {
+  it.each(['queued', null, undefined])('allows state %s only with complete known-unpaid evidence', async billingState => {
+    for (const status of [false, 'false']) {
+      const r: any = fixture(); Object.assign(r, { billingState, status, invoiceIssuance: null });
+      expect(invoicePreview(r).eligible).toBe(true);
+      await expect(prepareInvoiceBatch(memoryStore([r]).store, [r._id], 'synthetic-job', true)).resolves.toBeDefined();
+    }
+  });
+  it.each(['hold', 'processing', 'invoiced', 'open', 'unknown', '', false, {}])('state %j without invoiceIssuance holds preview and entire prepare', async billingState => {
+    const r: any = fixture('synthetic-b'); r.billingState = billingState;
+    expect(invoicePreview(r).eligible).toBe(false);
+    const { store } = memoryStore([fixture(), r]);
+    await expect(prepareInvoiceBatch(store, ['synthetic-a', 'synthetic-b'], 'synthetic-job', false)).rejects.toThrow();
+    expect(store.claim).not.toHaveBeenCalled();
+  });
+  it.each([true, 'true', undefined, null, '', 0, 'unpaid', 'pending'])('unknown/paid status %j never counts as known-unpaid', async status => {
+    const r: any = fixture(); r.status = status;
+    expect(invoicePreview(r).eligible).toBe(false);
+    const { store } = memoryStore([r]);
+    await expect(prepareInvoiceBatch(store, [r._id], 'synthetic-job', false)).rejects.toThrow();
+    expect(store.claim).not.toHaveBeenCalled();
+  });
+  it.each(['hold', 'processing', 'invoiced', 'open', 'unknown'])('post-queue %s race holds whole batch before provider work and preserves concurrent hold', async billingState => {
+    const { store, records } = memoryStore([fixture(), fixture('synthetic-b')]);
+    const batch = await prepareInvoiceBatch(store, ['synthetic-a', 'synthetic-b'], 'synthetic-job', false);
+    records[1].billingState = billingState;
+    const issue = vi.fn();
+    await expect(executeInvoiceBatch(store, batch, issue, vi.fn())).rejects.toThrow();
+    expect(issue).not.toHaveBeenCalled();
+    expect(records[0].invoiceIssuance).toBeUndefined();
+    expect(records[1].billingState).toBe(billingState);
+    expect(records[1].invoiceIssuance.phase).toBe('claimed');
+  });
+  it('state change after pre-IO reread is caught by attempt CAS with no provider call', async () => {
+    const { store, records } = memoryStore([fixture()]);
+    const batch = await prepareInvoiceBatch(store, ['synthetic-a'], 'synthetic-job', false);
+    const attempt = store.markAttempted;
+    store.markAttempted = vi.fn(async (r, id) => { records[0].billingState = 'hold'; return attempt(r, id); });
+    const issue = vi.fn();
+    await expect(executeInvoiceBatch(store, batch, issue, vi.fn())).rejects.toThrow();
+    expect(issue).not.toHaveBeenCalled(); expect(records[0].billingState).toBe('hold');
+  });
+  it.each(['billingState', 'status', 'billingOwnerCompanyId', 'splitCode', 'quantity', 'userId'])('post-provider %s race cannot complete or notify and remains uncertain', async field => {
+    const { store, records } = memoryStore([fixture()]);
+    const batch = await prepareInvoiceBatch(store, ['synthetic-a'], 'synthetic-job', false);
+    const notify = vi.fn();
+    await expect(executeInvoiceBatch(store, batch, vi.fn(async () => {
+      records[0][field] = field === 'quantity' ? 9 : field === 'status' ? true : 'synthetic-conflict';
+      return 'synthetic-invoice';
+    }), vi.fn(), notify)).rejects.toThrow();
+    expect(notify).not.toHaveBeenCalled(); expect(records[0].transcationId).toBe('000');
+    expect(records[0].invoiceIssuance.phase).toBe('uncertain');
+  });
+  it('every Mongo CAS uses known-unpaid and queued/absent state allowlists, including cleanup and completion', async () => {
+    const updateOne = vi.fn(async () => ({ modifiedCount: 1 }));
+    const r: any = fixture(); Object.assign(r, { billingState: 'queued', billingOwnerCompanyId: 'synthetic-owner', lotCode: 'SYNTHETIC-LOT' });
+    const store = mongoInvoiceBatchStore({ updateOne }, id => id, { billingOwnerCompanyId: 'synthetic-owner', splitCode: { $in: ['synthetic-split'] } });
+    await store.claim(r, 'synthetic-job'); await store.markAttempted(r, 'synthetic-job');
+    await store.complete(r, 'synthetic-job', 'synthetic-invoice'); await store.release(r._id, 'synthetic-job');
+    for (const [predicate] of updateOne.mock.calls as any) {
+      expect(predicate).toMatchObject({ status: { $in: [false, 'false'] }, billingState: { $in: [null, 'queued'] }, transcationId: '000' });
+    }
+    for (const [predicate] of updateOne.mock.calls.slice(0, 3) as any) {
+      expect(predicate).toMatchObject({ amount: 500, quantity: 2, billingOwnerCompanyId: 'synthetic-owner', lotCode: 'SYNTHETIC-LOT' });
+      expect(predicate.$expr.$and).toContainEqual({ $eq: ['$billingTerms', { $literal: r.billingTerms }] });
     }
   });
 });

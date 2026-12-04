@@ -27,6 +27,8 @@ import axios from 'axios';
 import mongoose from 'mongoose';
 import { assertProviderTotal, invoicePreview, paymentRequestFinancials } from '../../shared/billingTerms';
 import { executeInvoiceBatch, invoiceRecordRevision, mongoInvoiceBatchStore, prepareInvoiceBatch, type PreparedBatch } from '../services/persistedInvoiceBatch';
+import { getMongoDb } from '../mongodb';
+import { resolveInvoicePayer } from '../services/persistedInvoicePayer';
 
 // ─── JWT Helpers ──────────────────────────────────────────────────────────────
 
@@ -84,6 +86,7 @@ const portalTokenSchema = z.object({ portalToken: z.string() });
 async function getCompanyScope(companyId: string) {
   const company = await Company.findOne({ companyId }).lean();
   if (!company) throw new TRPCError({ code: 'NOT_FOUND', message: 'Company not found' });
+  if (company.companyId !== companyId) throw new TRPCError({ code: 'FORBIDDEN', message: 'Company identity is not established' });
   if (!company.portalEnabled) {
     throw new TRPCError({ code: 'FORBIDDEN', message: 'Portal access is not enabled for this company. Please contact Mottainai.' });
   }
@@ -111,6 +114,28 @@ async function getCompanyScope(companyId: string) {
     lotCodes,
     splitCodes: Array.from(splitCodes),
   };
+}
+
+// Token companyId is the login alias; only the server-resolved company _id is
+// the immutable capture owner. Shared settlement splits are NOT a tenant key.
+export function portalBillingScope(company: any, lotCodes: string[], splitCodes: string[]) {
+  if (!company._id || !company.companyId) throw new TRPCError({ code: 'FORBIDDEN', message: 'Billing ownership is not established' });
+  // Native rows may lack a separate lotCode. Owner evidence is mandatory regardless;
+  // when a lot is saved, it must belong to the operator, not a client-supplied lot.
+  return { billingOwnerCompanyId: String(company._id), splitCode: { $in: splitCodes },
+    $and: [{ $or: [{ lotCode: { $in: lotCodes } }, { lotCode: null }] }] };
+}
+function inBillingScope(record: any, scope: ReturnType<typeof portalBillingScope>) {
+  return record.billingOwnerCompanyId === scope.billingOwnerCompanyId &&
+    (record.lotCode == null || scope.$and[0].$or[0].lotCode?.$in.includes(record.lotCode)) &&
+    scope.splitCode.$in.includes(record.splitCode);
+}
+export function serializePortalBillingRecord(record: any, preview = false) {
+  const safe = { _id: String(record._id), buildingId: record.buildingId,
+    amount: record.amount, quantity: record.quantity, nameBin: record.nameBin, splitCode: record.splitCode,
+    month: record.billingMonth ?? record.month, createdAt: record.createdAt,
+    transcationId: record.transcationId, status: record.status, isMonthly: record.isMonthly };
+  return preview ? { ...safe, ...invoicePreview(record), invoiceRevision: invoiceRecordRevision(record) } : safe;
 }
 
 // In-memory batch job store (same pattern as billing.ts)
@@ -217,7 +242,8 @@ export const companyPortalRouter = router({
     .input(portalTokenSchema)
     .query(async ({ input }) => {
       const { companyId } = await verifyPortalToken(input.portalToken);
-      const { lotCodes, splitCodes } = await getCompanyScope(companyId);
+      const { company, lotCodes, splitCodes } = await getCompanyScope(companyId);
+      const billingScope = portalBillingScope(company, lotCodes, splitCodes);
 
       const [
         totalCustomers,
@@ -231,29 +257,29 @@ export const companyPortalRouter = router({
         Customer.countDocuments({ lotCode: { $in: lotCodes } }),
 
         // Total billing records
-        MonthlyBillData.countDocuments({ splitCode: { $in: splitCodes } }),
+        MonthlyBillData.countDocuments({ ...billingScope }),
 
         // Yet to bill
         MonthlyBillData.countDocuments({
-          splitCode: { $in: splitCodes },
+          ...billingScope,
           transcationId: '000',
         }),
 
         // Billed
         MonthlyBillData.countDocuments({
-          splitCode: { $in: splitCodes },
+          ...billingScope,
           transcationId: { $nin: ['000', null, ''] },
         }),
 
         // Total billed amount
         MonthlyBillData.aggregate([
-          { $match: { splitCode: { $in: splitCodes }, transcationId: { $nin: ['000', null, ''] } } },
+          { $match: { ...billingScope, transcationId: { $nin: ['000', null, ''] } } },
           { $group: { _id: null, total: { $sum: '$amount' } } },
         ]).then((r) => r[0]?.total || 0),
 
         // Total outstanding (yet to bill)
         MonthlyBillData.aggregate([
-          { $match: { splitCode: { $in: splitCodes }, transcationId: '000' } },
+          { $match: { ...billingScope, transcationId: '000' } },
           { $group: { _id: null, total: { $sum: '$amount' } } },
         ]).then((r) => r[0]?.total || 0),
       ]);
@@ -314,20 +340,22 @@ export const companyPortalRouter = router({
     }))
     .query(async ({ input }) => {
       const { companyId } = await verifyPortalToken(input.portalToken);
-      const { splitCodes } = await getCompanyScope(companyId);
+      const { company, lotCodes, splitCodes } = await getCompanyScope(companyId);
+      const billingScope = portalBillingScope(company, lotCodes, splitCodes);
 
-      const filter: any = { splitCode: { $in: splitCodes } };
+      const filter: any = { ...billingScope };
       if (input.status === 'billed') filter.transcationId = { $nin: ['000', null, ''] };
       if (input.status === 'yet_to_bill') filter.transcationId = '000';
-      if (input.month) filter.month = input.month;
+      if (input.month) filter.$or = [{ billingMonth: input.month }, { 'billingTerms.billingMonth': input.month }];
 
       const skip = (input.page - 1) * input.limit;
       const [records, total] = await Promise.all([
-        MonthlyBillData.find(filter).sort({ createdAt: -1 }).skip(skip).limit(input.limit).lean(),
+        MonthlyBillData.find(filter).select('_id buildingId amount quantity nameBin splitCode month billingMonth createdAt transcationId status isMonthly billingOwnerCompanyId lotCode')
+          .sort({ createdAt: -1 }).skip(skip).limit(input.limit).lean(),
         MonthlyBillData.countDocuments(filter),
       ]);
 
-      return { records, total, page: input.page, totalPages: Math.ceil(total / input.limit) };
+      return { records: records.filter(record => inBillingScope(record, billingScope)).map(record => serializePortalBillingRecord(record)), total, page: input.page, totalPages: Math.ceil(total / input.limit) };
     }),
 
   // ── Batch Invoicing (Company-Scoped) ────────────────────────────────────────
@@ -339,10 +367,11 @@ export const companyPortalRouter = router({
     }))
     .query(async ({ input }) => {
       const { companyId } = await verifyPortalToken(input.portalToken);
-      const { splitCodes } = await getCompanyScope(companyId);
+      const { company, lotCodes, splitCodes } = await getCompanyScope(companyId);
+      const billingScope = portalBillingScope(company, lotCodes, splitCodes);
 
       const filter = {
-        splitCode: { $in: splitCodes },
+        ...billingScope,
         transcationId: '000',
       };
 
@@ -357,7 +386,7 @@ export const companyPortalRouter = router({
       ]);
 
       return {
-        records: records.map(record => ({ ...record, ...invoicePreview(record), invoiceRevision: invoiceRecordRevision(record) })),
+        records: records.filter(record => inBillingScope(record, billingScope)).map(record => serializePortalBillingRecord(record, true)),
         total,
         totalAmount: totalAmountResult[0]?.total || 0,
         amountLabel: 'Persisted pre-tax unit amounts; use validated invoice totals for issuance',
@@ -375,13 +404,15 @@ export const companyPortalRouter = router({
     }))
     .mutation(async ({ input }) => {
       const { companyId } = await verifyPortalToken(input.portalToken);
-      const { splitCodes } = await getCompanyScope(companyId);
+      const { company, lotCodes, splitCodes } = await getCompanyScope(companyId);
+      const billingScope = portalBillingScope(company, lotCodes, splitCodes);
 
       // Load every selection in company scope: no eligible-subset substitution.
       const store = mongoInvoiceBatchStore(MonthlyBillData.collection,
-        id => new mongoose.Types.ObjectId(id), { splitCode: { $in: splitCodes } });
+        id => new mongoose.Types.ObjectId(id), billingScope);
       const selectedRecords = await store.load(input.recordIds);
       for (const record of selectedRecords) {
+        if (!inBillingScope(record, billingScope)) throw new TRPCError({ code: 'BAD_REQUEST', message: 'Entire batch held: billing ownership is not established' });
         if ((record.splitCode || '').toUpperCase().includes('LASIKA06') ||
           (record.lotCode || '').toUpperCase().includes('LASIKA06')) {
           throw new TRPCError({ code: 'BAD_REQUEST', message: 'Entire batch held: selected issuer is excluded' });
@@ -409,7 +440,7 @@ export const companyPortalRouter = router({
       });
 
       // Fire and forget
-      processBatchInBackground(jobId, batch, splitCodes).catch((err) => {
+      processBatchInBackground(jobId, batch, billingScope).catch((err) => {
         const job = portalBatchJobs.get(jobId);
         if (job) {
           job.status = 'failed';
@@ -543,27 +574,22 @@ export const companyPortalRouter = router({
 async function processBatchInBackground(
   jobId: string,
   batch: PreparedBatch,
-  splitCodes: string[]
+  billingScope: ReturnType<typeof portalBillingScope>
 ): Promise<void> {
   const job = portalBatchJobs.get(jobId)!;
   const key = process.env.PAYSTACK_SECRET_KEY;
   const store = mongoInvoiceBatchStore(MonthlyBillData.collection,
-    id => new mongoose.Types.ObjectId(id), { splitCode: { $in: splitCodes } });
+    id => new mongoose.Types.ObjectId(id), billingScope);
   if (!key) {
     for (const item of batch.invoices) await store.release(item.id, batch.claimId);
     throw new Error('Invoice provider is not configured');
   }
   const headers = { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' };
   await executeInvoiceBatch(store, batch, async ({ record, plan }) => {
-    // Contact fields only; class and amounts come exclusively from frozen evidence.
-    let contact: any = record;
-    if (record.userId && mongoose.Types.ObjectId.isValid(record.userId)) {
-      const customer = await Customer.collection.findOne({ _id: new mongoose.Types.ObjectId(record.userId) });
-      if (customer) contact = customer;
-    }
-    const customer = await getOrCreateCustomer(contact.email || record.email || '',
-      contact.customerName || contact.fullName || record.customerName || 'Customer', contact.phone);
-    if (!customer) throw new Error('Could not create invoice customer');
+    if (!inBillingScope(record, billingScope)) throw new Error('Invoice held: billing ownership changed');
+    const contact = await resolveInvoicePayer(await getMongoDb(), record);
+    const customer = await getOrCreateCustomer(contact.email, contact.fullName, contact.phone);
+    if (!customer?.customer_code) throw new Error('Could not resolve invoice customer');
     const invoiceData = {
       ...paymentRequestFinancials(plan), customer: customer.customer_code, send_notification: false,
     };
