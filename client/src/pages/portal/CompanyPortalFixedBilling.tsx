@@ -298,6 +298,11 @@ function LedgerTab({ companyId }: { companyId: string }) {
   const eligibleRecordIds = (batchPreview?.records ?? [])
     .map((record: any) => String(record._id))
     .filter(Boolean);
+  const batchRecords = batchPreview?.records ?? [];
+  const batchReady = eligibleRecordIds.length > 0 && batchPreview?.total === batchRecords.length &&
+    batchRecords.every((record: any) => record.eligible && record.invoiceTotal !== null && record.invoiceRevision);
+  const batchTotalKobo = batchRecords.reduce((sum: number, record: any) =>
+    sum + Math.round((record.invoiceTotal || 0) * 100), 0);
 
   // The portal operation must remain scoped by its verified portal token.
   const { data: jobStatus } = trpc.companyPortal.getBatchJobStatus.useQuery(
@@ -322,8 +327,8 @@ function LedgerTab({ companyId }: { companyId: string }) {
     }
   }
 
-  const unpaidCount = data?.total ?? 0;
-  const totalOutstanding = 0; // outstanding computed server-side per entry
+  const unpaidCount = eligibleRecordIds.length;
+  const totalOutstanding = batchTotalKobo / 100;
 
   return (
     <div className="space-y-4">
@@ -485,10 +490,11 @@ function LedgerTab({ companyId }: { companyId: string }) {
                 <div>
                   <div className="font-semibold text-amber-800">Confirm Batch Action</div>
                   <div className="text-amber-700 mt-1">
-                    This will send SMS and email payment requests to all customers with outstanding
-                    balances. Each message will include the total amount due (current month +
-                    outstanding) and a Paystack payment link.
+                    This issues the complete company-scoped billing preview using original persisted
+                    amounts, tax, splits and months, then sends payment notifications. It does not
+                    substitute ledger balances or today's tariff. Any held or missing record blocks the batch.
                   </div>
+                  {!batchReady && <div className="text-amber-800 mt-2">Review held records or use the Batch Invoice page for an explicit selection.</div>}
                 </div>
               </div>
             </div>
@@ -514,8 +520,10 @@ function LedgerTab({ companyId }: { companyId: string }) {
                 portalToken: token ?? "",
                 recordIds: eligibleRecordIds,
                 dryRun: false,
+                expectedTotalKobo: batchTotalKobo,
+                expectedRevisions: Object.fromEntries(batchRecords.map((record: any) => [String(record._id), record.invoiceRevision])),
               })}
-              disabled={batchMutation.isPending || !token || eligibleRecordIds.length === 0}
+              disabled={batchMutation.isPending || !token || !batchReady}
             >
               {batchMutation.isPending && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
               Send Payment Requests

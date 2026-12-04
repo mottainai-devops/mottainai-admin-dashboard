@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import type { BillingTerms } from '../../shared/billingTerms';
 
 export interface IMonthlyBillData extends Document {
   userId: string;
@@ -12,6 +13,12 @@ export interface IMonthlyBillData extends Document {
   quickbookInvoices?: string;
   transcationId?: string;
   isMonthly: boolean;
+  billingTerms?: BillingTerms;
+  invoiceIssuance?: { claimId: string; phase: 'claimed' | 'uncertain' | 'issued' };
+  billingMonth?: string;
+  billingState?: string | null;
+  billingOwnerCompanyId?: string;
+  lotCode?: string;
 }
 
 const MonthlyBillDataSchema = new Schema<IMonthlyBillData>({
@@ -26,6 +33,13 @@ const MonthlyBillDataSchema = new Schema<IMonthlyBillData>({
   quickbookInvoices: { type: String },
   transcationId: { type: String },
   isMonthly: { type: Boolean, required: true },
+  // No default/backfill: historical evidence must be explicitly reviewed.
+  billingTerms: { type: Schema.Types.Mixed },
+  invoiceIssuance: { type: Schema.Types.Mixed },
+  billingMonth: { type: String },
+  billingState: { type: String },
+  billingOwnerCompanyId: { type: String, immutable: true },
+  lotCode: { type: String },
 });
 
 export const MonthlyBillData = mongoose.model<IMonthlyBillData>('MonthlyBillData', MonthlyBillDataSchema, 'monthlybilldatas');

@@ -212,7 +212,8 @@ describe("T62-P0 pure-mutation authorization boundary", () => {
     expect(client).toContain('portalToken: token ?? ""');
     expect(triggerBlock).toContain("verifyPortalToken(input.portalToken)");
     expect(triggerBlock).toContain("getCompanyScope(companyId)");
-    expect(triggerBlock).toContain("splitCode: { $in: splitCodes }");
+    expect(triggerBlock).toContain("portalBillingScope(company, lotCodes, splitCodes)");
+    expect(portalRouter).toContain("billingOwnerCompanyId: String(company._id)");
     expect(triggerBlock).not.toContain("input.companyId");
   });
 });

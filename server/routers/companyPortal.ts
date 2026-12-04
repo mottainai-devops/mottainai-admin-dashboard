@@ -25,6 +25,10 @@ import {
 } from '../services/zohoService';
 import axios from 'axios';
 import mongoose from 'mongoose';
+import { assertProviderTotal, invoicePreview, paymentRequestFinancials } from '../../shared/billingTerms';
+import { executeInvoiceBatch, invoiceRecordRevision, mongoInvoiceBatchStore, prepareInvoiceBatch, type PreparedBatch } from '../services/persistedInvoiceBatch';
+import { getMongoDb } from '../mongodb';
+import { resolveInvoicePayer } from '../services/persistedInvoicePayer';
 
 // ─── JWT Helpers ──────────────────────────────────────────────────────────────
 
@@ -82,6 +86,7 @@ const portalTokenSchema = z.object({ portalToken: z.string() });
 async function getCompanyScope(companyId: string) {
   const company = await Company.findOne({ companyId }).lean();
   if (!company) throw new TRPCError({ code: 'NOT_FOUND', message: 'Company not found' });
+  if (company.companyId !== companyId) throw new TRPCError({ code: 'FORBIDDEN', message: 'Company identity is not established' });
   if (!company.portalEnabled) {
     throw new TRPCError({ code: 'FORBIDDEN', message: 'Portal access is not enabled for this company. Please contact Mottainai.' });
   }
@@ -111,9 +116,32 @@ async function getCompanyScope(companyId: string) {
   };
 }
 
+// Token companyId is the login alias; only the server-resolved company _id is
+// the immutable capture owner. Shared settlement splits are NOT a tenant key.
+export function portalBillingScope(company: any, lotCodes: string[], splitCodes: string[]) {
+  if (!company._id || !company.companyId) throw new TRPCError({ code: 'FORBIDDEN', message: 'Billing ownership is not established' });
+  // Native rows may lack a separate lotCode. Owner evidence is mandatory regardless;
+  // when a lot is saved, it must belong to the operator, not a client-supplied lot.
+  return { billingOwnerCompanyId: String(company._id), splitCode: { $in: splitCodes },
+    $and: [{ $or: [{ lotCode: { $in: lotCodes } }, { lotCode: null }] }] };
+}
+function inBillingScope(record: any, scope: ReturnType<typeof portalBillingScope>) {
+  return record.billingOwnerCompanyId === scope.billingOwnerCompanyId &&
+    (record.lotCode == null || scope.$and[0].$or[0].lotCode?.$in.includes(record.lotCode)) &&
+    scope.splitCode.$in.includes(record.splitCode);
+}
+export function serializePortalBillingRecord(record: any, preview = false) {
+  const safe = { _id: String(record._id), buildingId: record.buildingId,
+    amount: record.amount, quantity: record.quantity, nameBin: record.nameBin, splitCode: record.splitCode,
+    month: record.billingMonth ?? record.month, createdAt: record.createdAt,
+    transcationId: record.transcationId, status: record.status, isMonthly: record.isMonthly };
+  return preview ? { ...safe, ...invoicePreview(record), invoiceRevision: invoiceRecordRevision(record) } : safe;
+}
+
 // In-memory batch job store (same pattern as billing.ts)
 const portalBatchJobs = new Map<string, {
   status: 'running' | 'done' | 'failed';
+  companyId: string;
   total: number;
   processed: number;
   success: number;
@@ -214,7 +242,8 @@ export const companyPortalRouter = router({
     .input(portalTokenSchema)
     .query(async ({ input }) => {
       const { companyId } = await verifyPortalToken(input.portalToken);
-      const { lotCodes, splitCodes } = await getCompanyScope(companyId);
+      const { company, lotCodes, splitCodes } = await getCompanyScope(companyId);
+      const billingScope = portalBillingScope(company, lotCodes, splitCodes);
 
       const [
         totalCustomers,
@@ -228,29 +257,29 @@ export const companyPortalRouter = router({
         Customer.countDocuments({ lotCode: { $in: lotCodes } }),
 
         // Total billing records
-        MonthlyBillData.countDocuments({ splitCode: { $in: splitCodes } }),
+        MonthlyBillData.countDocuments({ ...billingScope }),
 
         // Yet to bill
         MonthlyBillData.countDocuments({
-          splitCode: { $in: splitCodes },
+          ...billingScope,
           transcationId: '000',
         }),
 
         // Billed
         MonthlyBillData.countDocuments({
-          splitCode: { $in: splitCodes },
+          ...billingScope,
           transcationId: { $nin: ['000', null, ''] },
         }),
 
         // Total billed amount
         MonthlyBillData.aggregate([
-          { $match: { splitCode: { $in: splitCodes }, transcationId: { $nin: ['000', null, ''] } } },
+          { $match: { ...billingScope, transcationId: { $nin: ['000', null, ''] } } },
           { $group: { _id: null, total: { $sum: '$amount' } } },
         ]).then((r) => r[0]?.total || 0),
 
         // Total outstanding (yet to bill)
         MonthlyBillData.aggregate([
-          { $match: { splitCode: { $in: splitCodes }, transcationId: '000' } },
+          { $match: { ...billingScope, transcationId: '000' } },
           { $group: { _id: null, total: { $sum: '$amount' } } },
         ]).then((r) => r[0]?.total || 0),
       ]);
@@ -307,29 +336,26 @@ export const companyPortalRouter = router({
       page: z.number().min(1).default(1),
       limit: z.number().min(1).max(100).default(50),
       status: z.enum(['all', 'billed', 'yet_to_bill']).default('all'),
-      month: z.string().optional(), // e.g. "2025-12"
+      month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional(),
     }))
     .query(async ({ input }) => {
       const { companyId } = await verifyPortalToken(input.portalToken);
-      const { splitCodes } = await getCompanyScope(companyId);
+      const { company, lotCodes, splitCodes } = await getCompanyScope(companyId);
+      const billingScope = portalBillingScope(company, lotCodes, splitCodes);
 
-      const filter: any = { splitCode: { $in: splitCodes } };
+      const filter: any = { ...billingScope };
       if (input.status === 'billed') filter.transcationId = { $nin: ['000', null, ''] };
       if (input.status === 'yet_to_bill') filter.transcationId = '000';
-      if (input.month) {
-        const [year, month] = input.month.split('-').map(Number);
-        const start = new Date(year, month - 1, 1);
-        const end = new Date(year, month, 1);
-        filter.createdAt = { $gte: start, $lt: end };
-      }
+      if (input.month) filter.$or = [{ billingMonth: input.month }, { 'billingTerms.billingMonth': input.month }];
 
       const skip = (input.page - 1) * input.limit;
       const [records, total] = await Promise.all([
-        MonthlyBillData.find(filter).sort({ createdAt: -1 }).skip(skip).limit(input.limit).lean(),
+        MonthlyBillData.find(filter).select('_id buildingId amount quantity nameBin splitCode month billingMonth createdAt transcationId status isMonthly billingOwnerCompanyId lotCode')
+          .sort({ createdAt: -1 }).skip(skip).limit(input.limit).lean(),
         MonthlyBillData.countDocuments(filter),
       ]);
 
-      return { records, total, page: input.page, totalPages: Math.ceil(total / input.limit) };
+      return { records: records.filter(record => inBillingScope(record, billingScope)).map(record => serializePortalBillingRecord(record)), total, page: input.page, totalPages: Math.ceil(total / input.limit) };
     }),
 
   // ── Batch Invoicing (Company-Scoped) ────────────────────────────────────────
@@ -341,10 +367,11 @@ export const companyPortalRouter = router({
     }))
     .query(async ({ input }) => {
       const { companyId } = await verifyPortalToken(input.portalToken);
-      const { splitCodes } = await getCompanyScope(companyId);
+      const { company, lotCodes, splitCodes } = await getCompanyScope(companyId);
+      const billingScope = portalBillingScope(company, lotCodes, splitCodes);
 
       const filter = {
-        splitCode: { $in: splitCodes },
+        ...billingScope,
         transcationId: '000',
       };
 
@@ -359,9 +386,10 @@ export const companyPortalRouter = router({
       ]);
 
       return {
-        records,
+        records: records.filter(record => inBillingScope(record, billingScope)).map(record => serializePortalBillingRecord(record, true)),
         total,
         totalAmount: totalAmountResult[0]?.total || 0,
+        amountLabel: 'Persisted pre-tax unit amounts; use validated invoice totals for issuance',
         page: input.page,
         totalPages: Math.ceil(total / input.limit),
       };
@@ -371,37 +399,38 @@ export const companyPortalRouter = router({
     .input(portalTokenSchema.extend({
       recordIds: z.array(z.string()).min(1).max(100),
       dryRun: z.boolean().default(false),
+      expectedTotalKobo: z.number().int().positive(),
+      expectedRevisions: z.record(z.string(), z.string().regex(/^[a-f0-9]{64}$/)),
     }))
     .mutation(async ({ input }) => {
       const { companyId } = await verifyPortalToken(input.portalToken);
-      const { splitCodes } = await getCompanyScope(companyId);
+      const { company, lotCodes, splitCodes } = await getCompanyScope(companyId);
+      const billingScope = portalBillingScope(company, lotCodes, splitCodes);
 
-      // Verify all records belong to this company
-      const records = await MonthlyBillData.find({
-        _id: { $in: input.recordIds.map((id) => new mongoose.Types.ObjectId(id)) },
-        splitCode: { $in: splitCodes },
-        transcationId: '000',
-      }).lean();
-
-      if (records.length === 0) {
-        throw new TRPCError({ code: 'BAD_REQUEST', message: 'No eligible records found for this company.' });
+      // Load every selection in company scope: no eligible-subset substitution.
+      const store = mongoInvoiceBatchStore(MonthlyBillData.collection,
+        id => new mongoose.Types.ObjectId(id), billingScope);
+      const selectedRecords = await store.load(input.recordIds);
+      for (const record of selectedRecords) {
+        if (!inBillingScope(record, billingScope)) throw new TRPCError({ code: 'BAD_REQUEST', message: 'Entire batch held: billing ownership is not established' });
+        if ((record.splitCode || '').toUpperCase().includes('LASIKA06') ||
+          (record.lotCode || '').toUpperCase().includes('LASIKA06')) {
+          throw new TRPCError({ code: 'BAD_REQUEST', message: 'Entire batch held: selected issuer is excluded' });
+        }
       }
-
+      const jobId = `portal-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const batch = await prepareInvoiceBatch(store, input.recordIds, jobId, input.dryRun,
+        { totalKobo: input.expectedTotalKobo, revisions: input.expectedRevisions });
       if (input.dryRun) {
-        const totalAmount = records.reduce((sum, r) => sum + ((r as any).amount || 0), 0);
-        return {
-          dryRun: true,
-          eligible: records.length,
-          totalAmount,
-          message: `Dry run: ${records.length} records would be invoiced for ₦${totalAmount.toLocaleString()}`,
-        };
+        return { dryRun: true, eligible: batch.invoices.length, totalAmount: batch.totalKobo / 100,
+          message: 'Dry run validated all selected persisted invoices; no provider calls' };
       }
 
       // Start background job
-      const jobId = `portal-${companyId}-${Date.now()}`;
       portalBatchJobs.set(jobId, {
         status: 'running',
-        total: records.length,
+        companyId,
+        total: batch.invoices.length,
         processed: 0,
         success: 0,
         failed: 0,
@@ -411,23 +440,23 @@ export const companyPortalRouter = router({
       });
 
       // Fire and forget
-      processBatchInBackground(jobId, records, companyId).catch((err) => {
+      processBatchInBackground(jobId, batch, billingScope).catch((err) => {
         const job = portalBatchJobs.get(jobId);
         if (job) {
           job.status = 'failed';
-          job.errors.push(err.message);
+          job.errors.push('Batch held; review persisted evidence and reconcile any uncertain provider outcome');
         }
       });
 
-      return { jobId, total: records.length, dryRun: false };
+      return { jobId, total: batch.invoices.length, totalAmount: batch.totalKobo / 100, dryRun: false };
     }),
 
   getBatchJobStatus: publicProcedure
     .input(portalTokenSchema.extend({ jobId: z.string() }))
     .query(async ({ input }) => {
-      await verifyPortalToken(input.portalToken);
       const job = portalBatchJobs.get(input.jobId);
-      if (!job) throw new TRPCError({ code: 'NOT_FOUND', message: 'Job not found' });
+      const { companyId } = await verifyPortalToken(input.portalToken);
+      if (!job || job.companyId !== companyId) throw new TRPCError({ code: 'NOT_FOUND', message: 'Job not found' });
       return job;
     }),
 
@@ -544,77 +573,36 @@ export const companyPortalRouter = router({
 
 async function processBatchInBackground(
   jobId: string,
-  records: any[],
-  companyId: string
+  batch: PreparedBatch,
+  billingScope: ReturnType<typeof portalBillingScope>
 ): Promise<void> {
   const job = portalBatchJobs.get(jobId)!;
-  const PAYSTACK_BASE = 'https://api.paystack.co';
   const key = process.env.PAYSTACK_SECRET_KEY;
+  const store = mongoInvoiceBatchStore(MonthlyBillData.collection,
+    id => new mongoose.Types.ObjectId(id), billingScope);
   if (!key) {
-    job.status = 'failed';
-    job.errors.push('PAYSTACK_SECRET_KEY not configured');
-    return;
+    for (const item of batch.invoices) await store.release(item.id, batch.claimId);
+    throw new Error('Invoice provider is not configured');
   }
   const headers = { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' };
-
-  for (const record of records) {
-    try {
-      // Idempotency: skip if already invoiced
-      const current = await MonthlyBillData.findById(record._id).lean();
-      if (!current || (current as any).transcationId !== '000') {
-        job.skipped++;
-        job.processed++;
-        continue;
-      }
-
-      // Skip LASIKA06
-      if ((record.splitCode || '').toUpperCase().includes('LASIKA06') ||
-          (record.lotCode || '').toUpperCase().includes('LASIKA06')) {
-        job.skipped++;
-        job.processed++;
-        continue;
-      }
-
-      const email = record.email || 'billing@mottainai.africa';
-      const fullName = record.customerName || record.fullName || 'Customer';
-
-      // Get or create Paystack customer
-      const customer = await getOrCreateCustomer(email, fullName, record.phone);
-      if (!customer) throw new Error('Could not create Paystack customer');
-
-      // Create invoice
-      const invoiceData: any = {
-        description: `Waste Disposal Service - ${record.month || 'Monthly'}`,
-        line_items: [{ name: record.binType || 'Waste Disposal', amount: (record.amount || 0) * 100, quantity: 1 }],
-        tax: [{ name: 'VAT', amount: Math.round((record.amount || 0) * 0.075 * 100) }],
-        customer: customer.customer_code,
-        send_notification: true,
-        due_date: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-      };
-
-      if (record.splitCode && record.splitCode !== '000') {
-        invoiceData.split_code = record.splitCode;
-      }
-
-      const invoiceResp = await axios.post(`${PAYSTACK_BASE}/paymentrequest`, invoiceData, { headers });
-      if (!invoiceResp.data.status) throw new Error(invoiceResp.data.message);
-
-      const transactionId = invoiceResp.data.data?.request_code || invoiceResp.data.data?.id;
-      await MonthlyBillData.findByIdAndUpdate(record._id, { transcationId: String(transactionId) });
-
-      job.success++;
-    } catch (err: any) {
-      job.failed++;
-      job.errors.push(`${record._id}: ${err.message}`);
-      if (job.errors.length > 20) job.errors = job.errors.slice(-20);
-    } finally {
-      job.processed++;
-    }
-
-    // Rate limit: 1 invoice per 1.5 seconds
-    await new Promise((r) => setTimeout(r, 1500));
-  }
-
+  await executeInvoiceBatch(store, batch, async ({ record, plan }) => {
+    if (!inBillingScope(record, billingScope)) throw new Error('Invoice held: billing ownership changed');
+    const contact = await resolveInvoicePayer(await getMongoDb(), record);
+    const customer = await getOrCreateCustomer(contact.email, contact.fullName, contact.phone);
+    if (!customer?.customer_code) throw new Error('Could not resolve invoice customer');
+    const invoiceData = {
+      ...paymentRequestFinancials(plan), customer: customer.customer_code, send_notification: false,
+    };
+    const response = await axios.post('https://api.paystack.co/paymentrequest', invoiceData, { headers });
+    if (!response.data.status) throw new Error('Invoice request failed');
+    assertProviderTotal(response.data.data, plan);
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    // Keep the established numeric transaction ID field contract.
+    return response.data.data?.id != null ? String(response.data.data.id) : '';
+  }, outcome => { job[outcome]++; job.processed++; }, async transactionId => {
+    const response = await axios.post(`https://api.paystack.co/paymentrequest/notify/${encodeURIComponent(transactionId)}`, {}, { headers });
+    if (!response.data.status) throw new Error('Invoice notification failed; invoice remains issued');
+  });
   job.status = 'done';
   job.completedAt = new Date();
 }
